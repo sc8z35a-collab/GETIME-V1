@@ -2,4 +2,10 @@
 <resources>
     <string name="app_name">GETIME V1</string>
     <string name="widget_description">極薄ピル型の純黒ミニマル・ストップウォッチ</string>
+    <string name="widget_start">START</string>
+    <string name="widget_stop">STOP</string>
+    <string name="widget_go">GO</string>
+    <string name="widget_lap">LAP</string>
+    <string name="widget_reset">RST</string>
+    <string name="widget_default_time">00:00.00</string>
 </resources>

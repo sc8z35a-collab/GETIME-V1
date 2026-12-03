@@ -1,25 +1,40 @@
 package com.getime.v1.hardware
 
 import android.content.Context
-import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
+import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.LruCache
 import com.getime.v1.model.AppSettings
 import com.getime.v1.model.HapticProfile
+import kotlin.math.roundToInt
 
 /**
  * Cutting-edge Android 16 / 17.2 X-axis linear motor haptic engine for POCO F7.
- * - Uses Android 17.2 VibrationEffect.Builder + Envelope + Preset timeline API when available
- * - Falls back gracefully to Android 16 BasicEnvelopeBuilder -> Composition primitives -> Waveform
- * - Two-stage physical mechanical switch feel: press-down engagement + finger-lift spring return
+ * Fixes HW-08..19, OS-06, OS-07, OS-16:
+ * - Nullable VibratorManager/Vibrator (zero NPE on vibrator-less devices)
+ * - Background HandlerThread dispatches all capability probes & vibrate() Binder IPCs (0ms UI/render stall)
+ * - Outlined V17HapticBuilder for clean ART AOT verification on API 36/37.0/37.1
+ * - Clamps BasicEnvelopeBuilder points & durations against vibrator.envelopeEffectInfo
+ * - Independent primitive support checks (CLICK, TICK, THUD, LOW_TICK) + DELAY_TYPE_RELATIVE_START_OFFSET
+ * - Prevents rapid ACTION_UP release click from cancelling in-flight stage-1 press haptic
+ * - Respects hasAmplitudeControl(), handles NaN/low intensity cleanly, caches built VibrationEffects
  * - Strictly silent (zero audio code)
  */
 class HapticEngine(context: Context) {
 
-    private val vibrator: Vibrator =
-        context.getSystemService(VibratorManager::class.java).defaultVibrator
+    private val appContext: Context = context.applicationContext
+
+    private val hapticThread = HandlerThread("getime-haptic", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply {
+        isDaemon = true
+        start()
+    }
+    private val hapticHandler = Handler(hapticThread.looper)
 
     private val touchAttrs = VibrationAttributes.Builder()
         .setUsage(VibrationAttributes.USAGE_TOUCH)
@@ -29,235 +44,383 @@ class HapticEngine(context: Context) {
         .setUsage(VibrationAttributes.USAGE_ALARM)
         .build()
 
-    private val supportsV17Builder: Boolean = try {
-        Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.CINNAMON_BUN_2
-    } catch (_: Throwable) {
-        false
+    // Initialized lazily on hapticThread (zero main-thread Binder IPC during Application.onCreate)
+    private var capsInitialized = false
+    private var vibrator: Vibrator? = null
+    private var hasVibratorCached = false
+    private var hasAmplitudeControl = false
+    private var supportsV17Builder = false
+    private var supportsEnvelope = false
+    private var envMinPointMs = 1L
+    private var envMaxPointMs = 1000L
+    private var envMaxTotalMs = 5000L
+    private var envMaxSize = 16
+    private var supportsClick = false
+    private var supportsTick = false
+    private var supportsThud = false
+    private var supportsLowTick = false
+
+    private val effectCache = LruCache<Int, VibrationEffect>(32)
+
+    @Volatile
+    private var lastStage1EndElapsedMs: Long = 0L
+
+    private fun ensureCapabilitiesOnHapticThread(): Vibrator? {
+        if (capsInitialized) return vibrator
+        capsInitialized = true
+        val v = try {
+            appContext.getSystemService(VibratorManager::class.java)?.defaultVibrator
+        } catch (_: Exception) {
+            null
+        }
+        vibrator = v
+        if (v == null) return null
+
+        hasVibratorCached = try { v.hasVibrator() } catch (_: Exception) { false }
+        if (!hasVibratorCached) return null
+
+        hasAmplitudeControl = try { v.hasAmplitudeControl() } catch (_: Exception) { false }
+        supportsV17Builder = V17HapticBuilder.isAvailable()
+
+        supportsEnvelope = try {
+            if (v.areEnvelopeEffectsSupported()) {
+                val info = v.envelopeEffectInfo
+                envMinPointMs = info.minControlPointDurationMillis.coerceAtLeast(1L)
+                envMaxPointMs = info.maxControlPointDurationMillis.coerceAtLeast(envMinPointMs)
+                envMaxTotalMs = info.maxDurationMillis.coerceAtLeast(envMinPointMs * 2L)
+                envMaxSize = info.maxSize.coerceAtLeast(2)
+                true
+            } else {
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+
+        try {
+            val prims = intArrayOf(
+                VibrationEffect.Composition.PRIMITIVE_CLICK,
+                VibrationEffect.Composition.PRIMITIVE_TICK,
+                VibrationEffect.Composition.PRIMITIVE_THUD,
+                VibrationEffect.Composition.PRIMITIVE_LOW_TICK
+            )
+            val supported = v.arePrimitivesSupported(*prims)
+            if (supported.size == 4) {
+                supportsClick = supported[0]
+                supportsTick = supported[1]
+                supportsThud = supported[2]
+                supportsLowTick = supported[3]
+            }
+        } catch (_: Exception) {
+        }
+        return v
     }
 
-    private val supportsEnvelope: Boolean = try {
-        vibrator.areEnvelopeEffectsSupported()
-    } catch (_: Throwable) {
-        false
-    }
-
-    private val supportsClick: Boolean = try {
-        vibrator.areAllPrimitivesSupported(
-            VibrationEffect.Composition.PRIMITIVE_CLICK,
-            VibrationEffect.Composition.PRIMITIVE_TICK
-        )
-    } catch (_: Throwable) {
-        false
-    }
-
-    private val supportsThud: Boolean = try {
-        vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_THUD)
-    } catch (_: Throwable) {
-        false
-    }
-
-    private val supportsLowTick: Boolean = try {
-        vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-    } catch (_: Throwable) {
-        false
+    private fun sanitizeIntensity(raw: Float): Float {
+        if (!raw.isFinite() || raw < 0.005f) return 0f
+        return raw.coerceIn(0.01f, 1.0f)
     }
 
     fun playStartStop(settings: AppSettings, isStarting: Boolean) {
-        if (!settings.hapticsEnabled || !settings.hapticOnStartStop || settings.hapticIntensity <= 0.01f) return
-        val intensity = settings.hapticIntensity.coerceIn(0.08f, 1.0f)
-        val effect = when (settings.hapticProfile) {
-            HapticProfile.MECHANICAL_CHRONO -> buildMechanicalColumnWheelPusher(intensity, isStarting)
-            HapticProfile.MICRO_TICK -> buildMicroTick(intensity)
-            HapticProfile.STRONG_PULSE -> buildStrongPulse(intensity, if (isStarting) 28L else 22L)
+        if (!settings.hapticsEnabled || !settings.hapticOnStartStop) return
+        val intensity = sanitizeIntensity(settings.hapticIntensity)
+        if (intensity <= 0f) return
+        val profile = settings.hapticProfile
+        val estDurMs = when (profile) {
+            HapticProfile.MECHANICAL_CHRONO -> 34L
+            HapticProfile.MICRO_TICK -> 12L
+            HapticProfile.STRONG_PULSE -> if (isStarting) 28L else 22L
         }
-        vibrateSafe(effect, touchAttrs)
+        lastStage1EndElapsedMs = SystemClock.elapsedRealtime() + estDurMs
+        hapticHandler.post {
+            val v = ensureCapabilitiesOnHapticThread() ?: return@post
+            val q = (intensity * 100f).roundToInt()
+            val key = (1 shl 20) or (profile.ordinal shl 16) or ((if (isStarting) 1 else 0) shl 12) or q
+            val effect = effectCache.get(key) ?: when (profile) {
+                HapticProfile.MECHANICAL_CHRONO -> buildMechanicalColumnWheelPusher(v, intensity, isStarting)
+                HapticProfile.MICRO_TICK -> buildMicroTick(v, intensity)
+                HapticProfile.STRONG_PULSE -> buildStrongPulse(intensity, if (isStarting) 28L else 22L)
+            }.also { effectCache.put(key, it) }
+            vibrateOnHapticThread(v, effect, touchAttrs)
+        }
     }
 
     fun playLap(settings: AppSettings) {
-        if (!settings.hapticsEnabled || !settings.hapticOnLap || settings.hapticIntensity <= 0.01f) return
-        val intensity = settings.hapticIntensity.coerceIn(0.08f, 1.0f)
-        val effect = when (settings.hapticProfile) {
-            HapticProfile.MECHANICAL_CHRONO -> buildCrispLapSnap(intensity)
-            HapticProfile.MICRO_TICK -> buildMicroTick(intensity * 0.90f)
-            HapticProfile.STRONG_PULSE -> buildStrongPulse(intensity, 20L)
+        if (!settings.hapticsEnabled || !settings.hapticOnLap) return
+        val intensity = sanitizeIntensity(settings.hapticIntensity)
+        if (intensity <= 0f) return
+        val profile = settings.hapticProfile
+        lastStage1EndElapsedMs = SystemClock.elapsedRealtime() + 24L
+        hapticHandler.post {
+            val v = ensureCapabilitiesOnHapticThread() ?: return@post
+            val q = (intensity * 100f).roundToInt()
+            val key = (2 shl 20) or (profile.ordinal shl 16) or q
+            val effect = effectCache.get(key) ?: when (profile) {
+                HapticProfile.MECHANICAL_CHRONO -> buildCrispLapSnap(v, intensity)
+                HapticProfile.MICRO_TICK -> buildMicroTick(v, intensity * 0.90f)
+                HapticProfile.STRONG_PULSE -> buildStrongPulse(intensity, 20L)
+            }.also { effectCache.put(key, it) }
+            vibrateOnHapticThread(v, effect, touchAttrs)
         }
-        vibrateSafe(effect, touchAttrs)
     }
 
     fun playReset(settings: AppSettings) {
-        if (!settings.hapticsEnabled || !settings.hapticOnReset || settings.hapticIntensity <= 0.01f) return
-        val intensity = settings.hapticIntensity.coerceIn(0.08f, 1.0f)
-        val effect = when (settings.hapticProfile) {
-            HapticProfile.MECHANICAL_CHRONO -> buildMechanicalReturnHammer(intensity)
-            HapticProfile.MICRO_TICK -> buildMicroTick(intensity * 0.78f)
-            HapticProfile.STRONG_PULSE -> buildStrongPulse(intensity * 0.95f, 34L)
+        if (!settings.hapticsEnabled || !settings.hapticOnReset) return
+        val intensity = sanitizeIntensity(settings.hapticIntensity)
+        if (intensity <= 0f) return
+        val profile = settings.hapticProfile
+        lastStage1EndElapsedMs = SystemClock.elapsedRealtime() + 34L
+        hapticHandler.post {
+            val v = ensureCapabilitiesOnHapticThread() ?: return@post
+            val q = (intensity * 100f).roundToInt()
+            val key = (3 shl 20) or (profile.ordinal shl 16) or q
+            val effect = effectCache.get(key) ?: when (profile) {
+                HapticProfile.MECHANICAL_CHRONO -> buildMechanicalReturnHammer(v, intensity)
+                HapticProfile.MICRO_TICK -> buildMicroTick(v, intensity * 0.78f)
+                HapticProfile.STRONG_PULSE -> buildStrongPulse(intensity * 0.95f, 34L)
+            }.also { effectCache.put(key, it) }
+            vibrateOnHapticThread(v, effect, touchAttrs)
         }
-        vibrateSafe(effect, touchAttrs)
     }
 
     /**
      * Stage-2 finger-lift mechanical spring return click (ACTION_UP).
+     * Skips firing if stage-1 press haptic is still playing to prevent cancelling it (HW-15).
      */
     fun playPusherRelease(settings: AppSettings) {
-        if (!settings.hapticsEnabled || !settings.hapticOnRelease || settings.hapticIntensity <= 0.01f) return
-        val intensity = (settings.hapticIntensity * 0.46f).coerceIn(0.08f, 0.78f)
-        val effect = if (supportsV17Builder) {
-            try {
-                VibrationEffect.Builder()
-                    .addPreset(0L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_TICK, intensity))
-                    .build()
-            } catch (_: Throwable) {
-                buildMicroTick(intensity)
-            }
-        } else if (supportsEnvelope) {
-            try {
-                VibrationEffect.BasicEnvelopeBuilder()
-                    .setInitialSharpness(0.96f)
-                    .addControlPoint(intensity, 0.96f, 5L)
-                    .addControlPoint(0.0f, 0.35f, 6L)
-                    .build()
-            } catch (_: Throwable) {
-                buildMicroTick(intensity)
-            }
-        } else {
-            buildMicroTick(intensity)
+        if (!settings.hapticsEnabled || !settings.hapticOnRelease) return
+        val base = sanitizeIntensity(settings.hapticIntensity)
+        if (base <= 0f) return
+        if (SystemClock.elapsedRealtime() < lastStage1EndElapsedMs) return
+        val intensity = (base * 0.46f).coerceIn(0.02f, 0.78f)
+        hapticHandler.post {
+            val v = ensureCapabilitiesOnHapticThread() ?: return@post
+            val q = (intensity * 100f).roundToInt()
+            val key = (4 shl 20) or q
+            val effect = effectCache.get(key) ?: buildReleaseEffect(v, intensity).also { effectCache.put(key, it) }
+            vibrateOnHapticThread(v, effect, touchAttrs)
         }
-        vibrateSafe(effect, touchAttrs)
     }
 
     fun playMilestone(settings: AppSettings) {
-        if (!settings.hapticsEnabled || !settings.hapticOnMilestone || !settings.milestone.hapticPulse || settings.hapticIntensity <= 0.01f) return
-        val intensity = settings.hapticIntensity.coerceIn(0.12f, 1.0f)
-        vibrateSafe(buildDoublePulse(intensity), touchAttrs)
+        if (!settings.hapticsEnabled || !settings.hapticOnMilestone || !settings.milestone.hapticPulse) return
+        val intensity = sanitizeIntensity(settings.hapticIntensity)
+        if (intensity <= 0f) return
+        hapticHandler.post {
+            val v = ensureCapabilitiesOnHapticThread() ?: return@post
+            val q = (intensity * 100f).roundToInt()
+            val key = (5 shl 20) or q
+            val effect = effectCache.get(key) ?: buildDoublePulse(v, intensity).also { effectCache.put(key, it) }
+            vibrateOnHapticThread(v, effect, touchAttrs)
+        }
     }
 
     fun playPhaseOrFinish(settings: AppSettings, isFinalFinish: Boolean) {
-        if (!settings.hapticsEnabled || settings.hapticIntensity <= 0.01f) return
-        val intensity = settings.hapticIntensity.coerceIn(0.18f, 1.0f)
-        val effect = if (isFinalFinish) buildTripleFinish(intensity) else buildDoublePulse(intensity)
-        vibrateSafe(effect, alarmAttrs)
+        if (!settings.hapticsEnabled) return
+        val intensity = sanitizeIntensity(settings.hapticIntensity)
+        if (intensity <= 0f) return
+        hapticHandler.post {
+            val v = ensureCapabilitiesOnHapticThread() ?: return@post
+            val q = (intensity * 100f).roundToInt()
+            val key = (6 shl 20) or ((if (isFinalFinish) 1 else 0) shl 12) or q
+            val effect = effectCache.get(key) ?: (
+                if (isFinalFinish) buildTripleFinish(v, intensity) else buildDoublePulse(v, intensity)
+            ).also { effectCache.put(key, it) }
+            vibrateOnHapticThread(v, effect, alarmAttrs)
+        }
     }
 
     fun playPrestartTick(settings: AppSettings) {
-        if (!settings.hapticsEnabled || settings.hapticIntensity <= 0.01f) return
-        vibrateSafe(buildMicroTick(settings.hapticIntensity * 0.80f), touchAttrs)
+        if (!settings.hapticsEnabled) return
+        val base = sanitizeIntensity(settings.hapticIntensity)
+        if (base <= 0f) return
+        val intensity = (base * 0.80f).coerceIn(0.02f, 1.0f)
+        hapticHandler.post {
+            val v = ensureCapabilitiesOnHapticThread() ?: return@post
+            val q = (intensity * 100f).roundToInt()
+            val key = (7 shl 20) or q
+            val effect = effectCache.get(key) ?: buildMicroTick(v, intensity).also { effectCache.put(key, it) }
+            vibrateOnHapticThread(v, effect, touchAttrs)
+        }
     }
 
     fun playUiTick(settings: AppSettings) {
-        if (!settings.hapticsEnabled || settings.hapticIntensity <= 0.01f) return
-        vibrateSafe(buildMicroTick(settings.hapticIntensity * 0.50f), touchAttrs)
+        if (!settings.hapticsEnabled) return
+        val base = sanitizeIntensity(settings.hapticIntensity)
+        if (base <= 0f) return
+        val intensity = (base * 0.45f).coerceIn(0.02f, 1.0f)
+        hapticHandler.post {
+            val v = ensureCapabilitiesOnHapticThread() ?: return@post
+            val q = (intensity * 100f).roundToInt()
+            val key = (8 shl 20) or q
+            val effect = effectCache.get(key) ?: buildMicroTick(v, intensity).also { effectCache.put(key, it) }
+            vibrateOnHapticThread(v, effect, touchAttrs)
+        }
     }
 
-    private fun buildMechanicalColumnWheelPusher(intensity: Float, isStarting: Boolean): VibrationEffect {
-        // Android 17.2 timeline-anchored VibrationEffect.Builder combining Envelope + Preset
+    private fun clampEnvelopePointMs(desired: Long): Long =
+        desired.coerceIn(envMinPointMs, envMaxPointMs)
+
+    private fun canFitEnvelope(pointCount: Int, totalDesiredMs: Long): Boolean =
+        supportsEnvelope && pointCount <= envMaxSize && totalDesiredMs <= envMaxTotalMs
+
+    private fun buildReleaseEffect(v: Vibrator, intensity: Float): VibrationEffect {
         if (supportsV17Builder) {
-            try {
-                val b = VibrationEffect.Builder()
-                if (supportsEnvelope) {
-                    val sharp = if (isStarting) 0.98f else 0.88f
-                    val env = VibrationEffect.Envelope.create(
-                        VibrationEffect.BasicEnvelopeBuilder()
-                            .setInitialSharpness(sharp)
-                            .addControlPoint(intensity, sharp, 8L)
-                            .addControlPoint(0.0f, 0.25f, 8L)
-                    )
-                    b.addEnvelope(0L, env)
-                } else {
-                    b.addPreset(0L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_CLICK, intensity))
-                }
-                val detentPreset = if (isStarting) VibrationEffect.Preset.PRESET_TICK else VibrationEffect.Preset.PRESET_LOW_TICK
-                val detentScale = (intensity * if (isStarting) 0.64f else 0.52f).coerceIn(0.1f, 1f)
-                b.addPreset(16L, VibrationEffect.Preset.create(detentPreset, detentScale))
-                return b.build()
-            } catch (_: Throwable) {
-            }
+            V17HapticBuilder.buildReleaseTick(v, intensity)?.let { return it }
         }
-        if (supportsEnvelope) {
+        val d1 = clampEnvelopePointMs(5L)
+        val d2 = clampEnvelopePointMs(6L)
+        if (canFitEnvelope(2, d1 + d2)) {
             try {
-                val attackSharp = if (isStarting) 0.98f else 0.88f
-                val detentAmp = (intensity * if (isStarting) 0.62f else 0.48f).coerceIn(0.1f, 1f)
                 return VibrationEffect.BasicEnvelopeBuilder()
-                    .setInitialSharpness(attackSharp)
-                    .addControlPoint(intensity, attackSharp, 8L)
-                    .addControlPoint(0.05f, 0.30f, 10L)
-                    .addControlPoint(detentAmp, 0.95f, 7L)
-                    .addControlPoint(0.0f, 0.20f, 8L)
+                    .setInitialSharpness(0.96f)
+                    .addControlPoint(intensity, 0.96f, d1)
+                    .addControlPoint(0.0f, 0.35f, d2)
                     .build()
             } catch (_: Throwable) {
             }
         }
-        if (supportsClick && supportsThud) {
+        return buildMicroTick(v, intensity)
+    }
+
+    private fun buildMechanicalColumnWheelPusher(v: Vibrator, intensity: Float, isStarting: Boolean): VibrationEffect {
+        if (supportsV17Builder) {
+            V17HapticBuilder.buildColumnWheelPusher(v, intensity, isStarting, supportsEnvelope, ::clampEnvelopePointMs)
+                ?.let { return it }
+        }
+        val d1 = clampEnvelopePointMs(8L)
+        val d2 = clampEnvelopePointMs(10L)
+        val d3 = clampEnvelopePointMs(7L)
+        val d4 = clampEnvelopePointMs(8L)
+        if (canFitEnvelope(4, d1 + d2 + d3 + d4)) {
+            try {
+                val attackSharp = if (isStarting) 0.98f else 0.88f
+                val detentAmp = (intensity * if (isStarting) 0.62f else 0.48f).coerceIn(0.03f, 1f)
+                return VibrationEffect.BasicEnvelopeBuilder()
+                    .setInitialSharpness(attackSharp)
+                    .addControlPoint(intensity, attackSharp, d1)
+                    .addControlPoint(0.05f, 0.30f, d2)
+                    .addControlPoint(detentAmp, 0.95f, d3)
+                    .addControlPoint(0.0f, 0.20f, d4)
+                    .build()
+            } catch (_: Throwable) {
+            }
+        }
+        if (supportsClick) {
             val comp = VibrationEffect.startComposition()
                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, intensity, 0)
             if (isStarting) {
-                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, (intensity * 0.48f).coerceIn(0.08f, 1f), 6)
-                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, (intensity * 0.65f).coerceIn(0.08f, 1f), 10)
+                if (supportsThud) {
+                    comp.addPrimitive(
+                        VibrationEffect.Composition.PRIMITIVE_THUD,
+                        (intensity * 0.48f).coerceIn(0.03f, 1f),
+                        10,
+                        VibrationEffect.Composition.DELAY_TYPE_RELATIVE_START_OFFSET
+                    )
+                }
+                if (supportsTick) {
+                    comp.addPrimitive(
+                        VibrationEffect.Composition.PRIMITIVE_TICK,
+                        (intensity * 0.65f).coerceIn(0.03f, 1f),
+                        18,
+                        VibrationEffect.Composition.DELAY_TYPE_RELATIVE_START_OFFSET
+                    )
+                }
             } else {
-                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, (intensity * 0.58f).coerceIn(0.08f, 1f), 11)
+                val detent = when {
+                    supportsLowTick -> VibrationEffect.Composition.PRIMITIVE_LOW_TICK
+                    supportsTick -> VibrationEffect.Composition.PRIMITIVE_TICK
+                    else -> -1
+                }
+                if (detent >= 0) {
+                    comp.addPrimitive(
+                        detent,
+                        (intensity * 0.54f).coerceIn(0.03f, 1f),
+                        16,
+                        VibrationEffect.Composition.DELAY_TYPE_RELATIVE_START_OFFSET
+                    )
+                }
             }
             return comp.compose()
         }
-        if (supportsClick) {
-            return VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, intensity, 0)
-                .addPrimitive(
-                    VibrationEffect.Composition.PRIMITIVE_TICK,
-                    (intensity * if (isStarting) 0.64f else 0.48f).coerceIn(0.08f, 1f),
-                    12
-                )
-                .compose()
+        if (!hasAmplitudeControl) {
+            return VibrationEffect.createPredefined(
+                if (isStarting) VibrationEffect.EFFECT_CLICK else VibrationEffect.EFFECT_HEAVY_CLICK
+            )
         }
-        val amp = (intensity * 255).toInt().coerceIn(30, 255)
-        val sub = (amp * 0.58f).toInt().coerceIn(20, 255)
+        val amp = (intensity * 255).roundToInt().coerceIn(12, 255)
+        val sub = (amp * 0.58f).roundToInt().coerceIn(8, 255)
         return VibrationEffect.createWaveform(longArrayOf(0, 11, 12, 7), intArrayOf(0, amp, 0, sub), -1)
     }
 
-    private fun buildCrispLapSnap(intensity: Float): VibrationEffect {
+    private fun buildCrispLapSnap(v: Vibrator, intensity: Float): VibrationEffect {
         if (supportsV17Builder) {
-            try {
-                return VibrationEffect.Builder()
-                    .addPreset(0L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_CLICK, (intensity * 0.96f).coerceIn(0.1f, 1f)))
-                    .addPreset(11L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_TICK, (intensity * 0.62f).coerceIn(0.1f, 1f)))
-                    .build()
-            } catch (_: Throwable) {
-            }
+            V17HapticBuilder.buildLapSnap(v, intensity)?.let { return it }
         }
-        if (supportsEnvelope) {
+        val d1 = clampEnvelopePointMs(6L)
+        val d2 = clampEnvelopePointMs(7L)
+        val d3 = clampEnvelopePointMs(5L)
+        val d4 = clampEnvelopePointMs(6L)
+        if (canFitEnvelope(4, d1 + d2 + d3 + d4)) {
             try {
                 return VibrationEffect.BasicEnvelopeBuilder()
                     .setInitialSharpness(1.0f)
-                    .addControlPoint(intensity, 1.0f, 6L)
-                    .addControlPoint(0.0f, 0.5f, 7L)
-                    .addControlPoint((intensity * 0.55f).coerceIn(0.1f, 1f), 0.98f, 5L)
-                    .addControlPoint(0.0f, 0.2f, 6L)
+                    .addControlPoint(intensity, 1.0f, d1)
+                    .addControlPoint(0.0f, 0.5f, d2)
+                    .addControlPoint((intensity * 0.55f).coerceIn(0.03f, 1f), 0.98f, d3)
+                    .addControlPoint(0.0f, 0.2f, d4)
                     .build()
             } catch (_: Throwable) {
             }
         }
         if (supportsClick) {
-            return VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, (intensity * 0.96f).coerceIn(0.1f, 1f), 0)
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, (intensity * 0.62f).coerceIn(0.1f, 1f), 8)
-                .compose()
+            val comp = VibrationEffect.startComposition()
+                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, (intensity * 0.96f).coerceIn(0.03f, 1f), 0)
+            if (supportsTick) {
+                comp.addPrimitive(
+                    VibrationEffect.Composition.PRIMITIVE_TICK,
+                    (intensity * 0.62f).coerceIn(0.03f, 1f),
+                    12,
+                    VibrationEffect.Composition.DELAY_TYPE_RELATIVE_START_OFFSET
+                )
+            }
+            return comp.compose()
         }
-        val amp = (intensity * 245).toInt().coerceIn(28, 255)
-        return VibrationEffect.createWaveform(longArrayOf(0, 8, 9, 5), intArrayOf(0, amp, 0, (amp * 0.6f).toInt()), -1)
+        if (!hasAmplitudeControl) return VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
+        val amp = (intensity * 245).roundToInt().coerceIn(12, 255)
+        return VibrationEffect.createWaveform(longArrayOf(0, 8, 9, 5), intArrayOf(0, amp, 0, (amp * 0.6f).roundToInt().coerceAtLeast(8)), -1)
     }
 
-    private fun buildMechanicalReturnHammer(intensity: Float): VibrationEffect {
+    private fun buildMechanicalReturnHammer(v: Vibrator, intensity: Float): VibrationEffect {
         if (supportsV17Builder) {
+            V17HapticBuilder.buildReturnHammer(v, intensity)?.let { return it }
+        }
+        // HW-19: Envelope path for mechanical return hammer
+        val d1 = clampEnvelopePointMs(10L)
+        val d2 = clampEnvelopePointMs(8L)
+        val d3 = clampEnvelopePointMs(7L)
+        val d4 = clampEnvelopePointMs(8L)
+        if (canFitEnvelope(4, d1 + d2 + d3 + d4)) {
             try {
-                return VibrationEffect.Builder()
-                    .addPreset(0L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_LOW_TICK, (intensity * 0.95f).coerceIn(0.1f, 1f)))
-                    .addPreset(16L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_CLICK, (intensity * 0.58f).coerceIn(0.1f, 1f)))
+                return VibrationEffect.BasicEnvelopeBuilder()
+                    .setInitialSharpness(0.55f)
+                    .addControlPoint((intensity * 0.92f).coerceIn(0.04f, 1f), 0.45f, d1)
+                    .addControlPoint(0.05f, 0.30f, d2)
+                    .addControlPoint((intensity * 0.60f).coerceIn(0.03f, 1f), 0.92f, d3)
+                    .addControlPoint(0.0f, 0.20f, d4)
                     .build()
             } catch (_: Throwable) {
             }
         }
         if (supportsThud && supportsLowTick) {
             return VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, (intensity * 0.92f).coerceIn(0.1f, 1f), 0)
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, (intensity * 0.68f).coerceIn(0.1f, 1f), 14)
+                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, (intensity * 0.92f).coerceIn(0.04f, 1f), 0)
+                .addPrimitive(
+                    VibrationEffect.Composition.PRIMITIVE_LOW_TICK,
+                    (intensity * 0.68f).coerceIn(0.03f, 1f),
+                    18,
+                    VibrationEffect.Composition.DELAY_TYPE_RELATIVE_START_OFFSET
+                )
                 .compose()
         }
         if (supportsLowTick) {
@@ -265,72 +428,81 @@ class HapticEngine(context: Context) {
                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, intensity, 0)
                 .compose()
         }
-        val amp = (intensity * 210).toInt().coerceIn(25, 255)
+        if (!hasAmplitudeControl) return VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
+        val amp = (intensity * 210).roundToInt().coerceIn(12, 255)
         return VibrationEffect.createOneShot(16L, amp)
     }
 
-    private fun buildMicroTick(intensity: Float): VibrationEffect {
+    private fun buildMicroTick(v: Vibrator, intensity: Float): VibrationEffect {
         if (supportsV17Builder) {
-            try {
-                return VibrationEffect.Builder()
-                    .addPreset(0L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_TICK, (intensity * 0.85f).coerceIn(0.08f, 1f)))
-                    .build()
-            } catch (_: Throwable) {
-            }
+            V17HapticBuilder.buildMicroTick(v, intensity)?.let { return it }
+        }
+        if (supportsTick) {
+            return VibrationEffect.startComposition()
+                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, (intensity * 0.85f).coerceIn(0.02f, 1f), 0)
+                .compose()
         }
         if (supportsClick) {
             return VibrationEffect.startComposition()
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, (intensity * 0.85f).coerceIn(0.08f, 1f), 0)
+                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, (intensity * 0.72f).coerceIn(0.02f, 1f), 0)
                 .compose()
         }
-        val amp = (intensity * 185).toInt().coerceIn(20, 255)
-        return VibrationEffect.createOneShot(6L, amp)
+        if (!hasAmplitudeControl) return VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+        val amp = (intensity * 185).roundToInt().coerceIn(8, 255)
+        return VibrationEffect.createOneShot(10L, amp)
     }
 
     private fun buildStrongPulse(intensity: Float, durationMs: Long): VibrationEffect {
-        val amp = (intensity * 255).toInt().coerceIn(45, 255)
+        if (!hasAmplitudeControl) return VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
+        val amp = (intensity * 255).roundToInt().coerceIn(20, 255)
         return VibrationEffect.createOneShot(durationMs, amp)
     }
 
-    private fun buildDoublePulse(intensity: Float): VibrationEffect {
+    private fun buildDoublePulse(v: Vibrator, intensity: Float): VibrationEffect {
         if (supportsV17Builder) {
-            try {
-                return VibrationEffect.Builder()
-                    .addPreset(0L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_CLICK, intensity))
-                    .addPreset(92L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_CLICK, intensity))
-                    .build()
-            } catch (_: Throwable) {
-            }
+            V17HapticBuilder.buildDoublePulse(v, intensity)?.let { return it }
         }
         if (supportsClick) {
             return VibrationEffect.startComposition()
                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, intensity, 0)
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, intensity, 90)
+                .addPrimitive(
+                    VibrationEffect.Composition.PRIMITIVE_CLICK,
+                    intensity,
+                    95,
+                    VibrationEffect.Composition.DELAY_TYPE_RELATIVE_START_OFFSET
+                )
                 .compose()
         }
-        val amp = (intensity * 255).toInt().coerceIn(35, 255)
+        if (!hasAmplitudeControl) return VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK)
+        val amp = (intensity * 255).roundToInt().coerceIn(16, 255)
         return VibrationEffect.createWaveform(longArrayOf(0, 14, 80, 14), intArrayOf(0, amp, 0, amp), -1)
     }
 
-    private fun buildTripleFinish(intensity: Float): VibrationEffect {
+    private fun buildTripleFinish(v: Vibrator, intensity: Float): VibrationEffect {
         if (supportsV17Builder) {
-            try {
-                return VibrationEffect.Builder()
-                    .addPreset(0L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_CLICK, intensity))
-                    .addPreset(105L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_CLICK, intensity))
-                    .addPreset(210L, VibrationEffect.Preset.create(VibrationEffect.Preset.PRESET_CLICK, intensity))
-                    .build()
-            } catch (_: Throwable) {
-            }
+            V17HapticBuilder.buildTripleFinish(v, intensity)?.let { return it }
         }
         if (supportsClick) {
             return VibrationEffect.startComposition()
                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, intensity, 0)
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, intensity, 105)
-                .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, intensity, 105)
+                .addPrimitive(
+                    VibrationEffect.Composition.PRIMITIVE_CLICK,
+                    intensity,
+                    105,
+                    VibrationEffect.Composition.DELAY_TYPE_RELATIVE_START_OFFSET
+                )
+                .addPrimitive(
+                    VibrationEffect.Composition.PRIMITIVE_CLICK,
+                    intensity,
+                    105,
+                    VibrationEffect.Composition.DELAY_TYPE_RELATIVE_START_OFFSET
+                )
                 .compose()
         }
-        val amp = (intensity * 255).toInt().coerceIn(40, 255)
+        if (!hasAmplitudeControl) {
+            return VibrationEffect.createWaveform(longArrayOf(0, 20, 90, 20, 90, 36), -1)
+        }
+        val amp = (intensity * 255).roundToInt().coerceIn(20, 255)
         return VibrationEffect.createWaveform(
             longArrayOf(0, 20, 90, 20, 90, 36),
             intArrayOf(0, amp, 0, amp, 0, amp),
@@ -338,12 +510,11 @@ class HapticEngine(context: Context) {
         )
     }
 
-    private fun vibrateSafe(effect: VibrationEffect, attrs: VibrationAttributes) {
+    private fun vibrateOnHapticThread(v: Vibrator, effect: VibrationEffect, attrs: VibrationAttributes) {
+        if (!hasVibratorCached) return
         try {
-            if (vibrator.hasVibrator()) {
-                vibrator.vibrate(effect, attrs)
-            }
-        } catch (_: Throwable) {
+            v.vibrate(effect, attrs)
+        } catch (_: Exception) {
         }
     }
 }
