@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle outer Swiss chronometer ring -->
+    <path
+        android:pathData="M54,23 A31,31 0 1,1 53.99,23 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeAlpha="0.92" />
+    <!-- 12 precision Swiss hour/5-second ticks -->
+    <path
+        android:pathData="M54,26 L54,31 M54,77 L54,82 M26,54 L31,54 M77,54 L82,54"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="butt" />
+    <path
+        android:pathData="M68,29.75 L66,33.21 M78.25,40 L74.79,42 M78.25,68 L74.79,66 M68,78.25 L66,74.79 M40,78.25 L42,74.79 M29.75,68 L33.21,66 M29.75,40 L33.21,42 M40,29.75 L42,33.21"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.1"
+        android:strokeAlpha="0.55"
+        android:strokeLineCap="butt" />
+    <!-- Sharp Braun Signal Orange chronometer hand pointing to upper-right -->
+    <path
+        android:pathData="M54,54 L72.5,35.5"
+        android:strokeColor="#FF5500"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round" />
+    <!-- Counter-balance tail -->
+    <path
+        android:pathData="M54,54 L49.2,58.8"
+        android:strokeColor="#FF5500"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round" />
+    <!-- Precision center pivot -->
+    <path
+        android:fillColor="#FF5500"
+        android:pathData="M54,51.2 A2.8,2.8 0 1,1 53.99,51.2 Z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M54,52.8 A1.2,1.2 0 1,1 53.99,52.8 Z" />
+</vector>
