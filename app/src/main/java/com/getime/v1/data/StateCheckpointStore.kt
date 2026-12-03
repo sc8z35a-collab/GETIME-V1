@@ -268,7 +268,7 @@ class StateCheckpointStore(context: Context) {
         var savedElapsedNanos = 0L
         var savedWallClockMillis = 0L
         var savedBootCount = -1
-        var timerDurationNanos = 180_000_000_000L
+        var timerDurationNanos = 300_000_000_000L
         var timerFinishNotified = false
         var hasCustomIdleTimerDuration = false
         var intervalPhase = IntervalPhase.WORK
@@ -299,7 +299,7 @@ class StateCheckpointStore(context: Context) {
                 "saved_elapsed_ns" -> savedElapsedNanos = safeNextLong(r, 0L)
                 "wall_ms" -> savedWallClockMillis = safeNextLong(r, 0L)
                 "boot_cnt" -> savedBootCount = safeNextInt(r, -1)
-                "timer_dur_ns" -> timerDurationNanos = safeNextLong(r, 180_000_000_000L)
+                "timer_dur_ns" -> timerDurationNanos = safeNextLong(r, 300_000_000_000L)
                 "timer_fin" -> timerFinishNotified = safeNextBoolean(r, false)
                 "timer_custom_idle" -> hasCustomIdleTimerDuration = safeNextBoolean(r, false)
                 "iv_phase" -> intervalPhase = safeEnum(safeNextString(r, IntervalPhase.WORK.name), IntervalPhase.WORK)

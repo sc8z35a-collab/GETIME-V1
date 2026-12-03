@@ -1,9 +1,9 @@
 package com.getime.v1.model
 
-enum class AppMode(val shortLabel: String, val jpLabel: String) {
-    STOPWATCH("STOPWATCH", "ストップウォッチ"),
-    TIMER("TIMER", "タイマー"),
-    INTERVAL("INTERVAL", "インターバル")
+enum class AppMode(val shortCode: String, val shortLabel: String, val jpLabel: String) {
+    STOPWATCH("SW", "STOPWATCH", "ストップウォッチ"),
+    TIMER("TMR", "TIMER", "タイマー"),
+    INTERVAL("INT", "INTERVAL", "インターバル")
 }
 
 enum class RunState {
@@ -119,7 +119,7 @@ data class IntervalConfig(
     )
 
     companion object {
-        const val MAX_INTERVAL_PHASE_SECONDS = 86_400
+        const val MAX_INTERVAL_PHASE_SECONDS = 1_800 // 30 minutes (WORK & REST)
         const val MAX_INTERVAL_SETS = 9_999
     }
 }
@@ -187,7 +187,7 @@ data class AppSettings(
     val startOffsetSeconds: Long = 0L,
     val prestartSeconds: Int = 0,
     val autoArchiveOnReset: Boolean = true,
-    val timerDurationSeconds: Long = 180L,
+    val timerDurationSeconds: Long = 300L,
     val timerAllowOvertime: Boolean = true,
     val intervalConfig: IntervalConfig = IntervalConfig(),
 

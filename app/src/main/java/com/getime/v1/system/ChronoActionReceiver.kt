@@ -43,6 +43,26 @@ class ChronoActionReceiver : BroadcastReceiver() {
             ACTION_RESET -> app.engine.reset()
             ACTION_ALARM_TICK -> {
                 app.engine.tick()
+                val nowNs = android.os.SystemClock.elapsedRealtimeNanos()
+                val nextDeadline = app.engine.nextDeadlineElapsedNanos(nowNs)
+                val earlyRemNs = if (nextDeadline != null) nextDeadline - nowNs else -1L
+                if (earlyRemNs in 1L..25_000_000L) {
+                    val pending = goAsync()
+                    flushExecutor.execute {
+                        try {
+                            val sleepMs = (earlyRemNs + 999_999L) / 1_000_000L
+                            Thread.sleep(sleepMs)
+                            app.engine.tick()
+                            ChronoWidgetProvider.updateAll(context)
+                            ChronoAlarmScheduler.sync(context)
+                            app.engine.flushCheckpoint(timeoutMs = 1_500L)
+                        } catch (_: Exception) {
+                        } finally {
+                            pending.finish()
+                        }
+                    }
+                    return
+                }
                 ChronoWidgetProvider.updateAll(context)
                 ChronoAlarmScheduler.sync(context)
             }

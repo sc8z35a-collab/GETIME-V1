@@ -32,7 +32,8 @@ object ChronoAlarmScheduler {
             return
         }
 
-        val triggerMs = (deadlineNs / TimeFormatter.NANOS_PER_MILLI).coerceAtLeast(SystemClock.elapsedRealtime() + 100L)
+        val triggerMs = ((deadlineNs + 500_000L) / TimeFormatter.NANOS_PER_MILLI)
+            .coerceAtLeast(SystemClock.elapsedRealtime() + 1L)
         try {
             if (alarmManager.canScheduleExactAlarms()) {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerMs, pi)

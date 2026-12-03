@@ -341,7 +341,7 @@ class LapAnalysisDialog(
             val snap = app.engine.snapshot()
             val s = app.settingsStore.current
             val text = LapAnalyzer.formatForClipboard(
-                title = snap.mode.jpLabel,
+                title = snap.mode.shortCode,
                 totalNanos = snap.totalElapsedNanos,
                 downtimeNanos = snap.downtimeNanos,
                 laps = snap.laps,

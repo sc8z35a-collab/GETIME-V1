@@ -84,7 +84,7 @@ class HistoryDatabase(context: Context) :
 
     fun insertSession(session: SessionRecord): Long {
         val db = writableDatabase
-        val safeTitle = session.title.trim().ifEmpty { session.mode.jpLabel }
+        val safeTitle = session.title.trim().ifEmpty { session.mode.shortCode }
         val safeTag = session.tag.trim()
         val safeDistance = if (session.distanceMeters.isFinite() && session.distanceMeters >= 0.0) {
             session.distanceMeters
