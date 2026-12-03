@@ -1,5 +1,6 @@
 package com.getime.v1.ui.view
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -9,6 +10,8 @@ import com.getime.v1.engine.ChronoSnapshot
 import com.getime.v1.hardware.FontManager
 import com.getime.v1.model.*
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.pow
@@ -16,19 +19,14 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Shared zero-allocation 120Hz Braun / Swiss Chronometer renderer used by BOTH
+ * Shared zero-allocation Braun / Swiss Chronometer renderer used by BOTH
  * the dedicated-thread ChronoSurfaceView (MainActivity) and ChronoDialView (Settings preview).
  *
- * Fixes HW-33..47 & HW-61..62:
- * - Zero per-frame allocations (primitive font key, reusable FontMetrics, CharArray Perf HUD & prestart,
- *   cached lap trig LUT, single formatInto per frame)
- * - Fixed digitRollTransition (captures rollOutBuf cleanly before overwrite, clips rect, aligns widths)
- * - Height + width constrained time readout (never collides with progress bar or preview ring)
- * - Constant-width '0' template centering (eliminates jitter & halves HarfBuzz measureText calls)
- * - 14dp portrait margin inset (lap dots, needle tip, recoil, pixel shift never clip)
- * - forceCircularMode + snapAnimationsToState() for SettingsDialog preview
- * - Premultiplied blendColor(), multiplicative withAlpha(), background-adaptive REST accent
- * - Corner edge pulse & Perf HUD drawn outside pixelShift translation
+ * v2.3.0 Ultra Energy Saver upgrades:
+ * - Offscreen tight-bounded Bitmap cache for the static 60-tick dial (61 vector strokes -> 1 GPU quad blit)
+ * - HarfBuzz measureText() & FontMetrics layout cache (0 text-shaping measurement calls in steady state)
+ * - Ambient AMOLED dimming attenuation when screen is untouched
+ * - Pure animation-active return from stepAnimations() enabling immediate 120Hz -> 1/10/15/60Hz step-down
  */
 class ChronoDialRenderer(
     density: Float,
@@ -44,13 +42,19 @@ class ChronoDialRenderer(
     @Volatile
     var forceCircularMode: Boolean = false
 
+    @Volatile
+    var enableStaticCache: Boolean = false
+
+    @Volatile
+    var ambientDimmed: Boolean = false
+
     fun updateDensity(newDensity: Float) {
         if (newDensity.isFinite() && newDensity > 0f) {
             density = newDensity
         }
     }
 
-    // Springs & pulses stepped at 120Hz
+    // Springs & pulses
     private val activeSpring = SpringValue(0f, stiffness = 280f, damping = 28f)
     private val pausedDimSpring = SpringValue(1f, stiffness = 220f, damping = 26f)
     private val mechanicalKickSpring = SpringValue(1f, stiffness = 820f, damping = 24f)
@@ -77,6 +81,33 @@ class ChronoDialRenderer(
     private val prestartChars = CharArray(6)
     private val perfHudChars = CharArray(96)
     private val reusableFm = Paint.FontMetrics()
+
+    // HarfBuzz measureText + FontMetrics cache (0 measurement calls/frame in steady state)
+    private var cachedFontVersion: Int = 0
+    private var cachedLayoutSig: Int = Int.MIN_VALUE
+    private var cachedLayoutMaxW: Float = Float.NaN
+    private var cachedLayoutMaxH: Float = Float.NaN
+    private var cachedLayoutRawBase: Float = Float.NaN
+    private var cachedLayoutDecRatio: Float = Float.NaN
+    private var cachedMainTextSize: Float = 0f
+    private var cachedFracTextSize: Float = 0f
+    private var cachedTemplateMainW: Float = 0f
+    private var cachedTemplateFracW: Float = 0f
+    private var cachedFmAscent: Float = 0f
+    private var cachedFmDescent: Float = 0f
+
+    // Tight-bounded offscreen Bitmap cache for static 60-tick dial (61 draw ops -> 1 blit)
+    private var staticRingBitmap: Bitmap? = null
+    private var cachedRingPx: Int = 0
+    private var cachedRingPrimary: Int = 0
+    private var cachedRingDensity: Float = 0f
+
+    private var staticBarBitmap: Bitmap? = null
+    private var cachedBarW: Int = 0
+    private var cachedBarH: Int = 0
+    private var cachedBarPrimary: Int = 0
+    private var cachedBarDensity: Float = 0f
+    private val bitmapBlitPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     // Cached lap marker trig coordinates (recomputed only when laps list reference changes, HW-46)
     private var cachedLapsRef: List<LapRecord>? = null
@@ -133,7 +164,17 @@ class ChronoDialRenderer(
     @Volatile var measuredFps: Float = 0f
     @Volatile var measuredRenderMicros: Long = 0L
     @Volatile var measuredTouchLagMs: Float = 0f
-    @Volatile var displayRefreshHz: Float = 120f
+    @Volatile var displayRefreshHz: Float = 60f
+
+    fun releaseCaches() {
+        staticRingBitmap?.recycle()
+        staticRingBitmap = null
+        cachedRingPx = 0
+        staticBarBitmap?.recycle()
+        staticBarBitmap = null
+        cachedBarW = 0
+        cachedBarH = 0
+    }
 
     fun triggerChronoPulse(isMilestone: Boolean = false) {
         // HW-43: Gate milestone visual flash specifically at trigger time, not lap/finish flashes
@@ -171,7 +212,8 @@ class ChronoDialRenderer(
     }
 
     /**
-     * Advances 120Hz springs & pulses. Returns true while animations or running clock need next frame.
+     * Advances tactile springs & pulses. Returns true ONLY while transient visual animations are active,
+     * allowing ChronoSurfaceView to immediately step down from 120Hz burst to ultra-low-power steady cadence.
      */
     fun stepAnimations(snapshot: ChronoRenderSnapshot, dtSeconds: Float): Boolean {
         val isRunning = snapshot.state == RunState.RUNNING || snapshot.state == RunState.PRESTART
@@ -196,7 +238,6 @@ class ChronoDialRenderer(
         if (s.digitRollTransition) {
             val prevKey = lastSecondKey
             val prevHadValidRoll = wasRollEnabled && prevKey != Long.MIN_VALUE && currentBuf.mainLen > 0
-            // Copy currentBuf to sampleMainChars temporarily (max 28 bytes, zero alloc)
             val savedLen = currentBuf.mainLen
             if (prevHadValidRoll) {
                 System.arraycopy(currentBuf.mainChars, 0, sampleMainChars, 0, savedLen)
@@ -204,7 +245,6 @@ class ChronoDialRenderer(
             formatCurrentBufIfNeeded(snapshot, s)
 
             if (!wasRollEnabled) {
-                // Newly toggled ON: prime silently without self-ghosting
                 wasRollEnabled = true
                 lastSecondKey = currentBuf.mainDigitKey
                 System.arraycopy(currentBuf.mainChars, 0, rollOutBuf, 0, currentBuf.mainLen)
@@ -234,7 +274,7 @@ class ChronoDialRenderer(
             rollProgress = 1f
         }
 
-        return animating || isRunning
+        return animating
     }
 
     fun draw(
@@ -272,7 +312,8 @@ class ChronoDialRenderer(
 
         val accent = effectiveAccentColor(s, snapshot)
         val primary = s.primaryTextColor
-        val alphaMul = pausedDimSpring.value
+        val ambientMul = if (ambientDimmed) 0.72f else 1f
+        val alphaMul = pausedDimSpring.value * ambientMul
         val isLandscapeGiant = !forceCircularMode && (w > h * 1.18f || h < 230f * density)
 
         canvas.save()
@@ -282,9 +323,9 @@ class ChronoDialRenderer(
         canvas.translate(pixelShiftX, pixelShiftY)
 
         if (isLandscapeGiant) {
-            drawLandscapeGiant(canvas, w, h, s, snapshot, primary, accent, alphaMul)
+            drawLandscapeGiant(canvas, w, h, s, snapshot, primary, accent, alphaMul, ambientMul)
         } else {
-            drawPortraitChronograph(canvas, w, h, s, snapshot, primary, accent, alphaMul)
+            drawPortraitChronograph(canvas, w, h, s, snapshot, primary, accent, alphaMul, ambientMul)
         }
         canvas.restore()
 
@@ -317,7 +358,8 @@ class ChronoDialRenderer(
         snapshot: ChronoRenderSnapshot,
         primary: Int,
         accent: Int,
-        alphaMul: Float
+        alphaMul: Float,
+        ambientMul: Float
     ) {
         val cx = w * 0.5f
         val cy = h * 0.50f
@@ -329,7 +371,7 @@ class ChronoDialRenderer(
 
         val showRing = s.showChronoRing && baseRadius > 36f * density
         if (showRing) {
-            drawSwissChronoRing(canvas, cx, cy, radius, s, snapshot, primary, accent)
+            drawSwissChronoRing(canvas, cx, cy, radius, s, snapshot, primary, accent, ambientMul)
         }
 
         if (snapshot.state == RunState.PRESTART) {
@@ -349,7 +391,8 @@ class ChronoDialRenderer(
         snapshot: ChronoRenderSnapshot,
         primary: Int,
         accent: Int,
-        alphaMul: Float
+        alphaMul: Float,
+        ambientMul: Float
     ) {
         val cx = w * 0.5f
         val cy = if (s.showChronoRing) h * 0.56f else h * 0.50f
@@ -359,13 +402,13 @@ class ChronoDialRenderer(
             val barW = (w * 0.78f * kickScale).coerceAtMost(w - 20f * density)
             val left = cx - barW * 0.5f
             val y = h * 0.16f
-            tickPaint.strokeWidth = 1f * density
-            for (i in 0..60) {
-                val tx = left + (barW * i / 60f)
-                val major = (i % 5 == 0)
-                val th = if (major) 7.5f * density else 3.5f * density
-                tickPaint.color = withAlpha(primary, if (major) 0.44f else 0.18f)
-                canvas.drawLine(tx, y - th * 0.5f, tx, y + th * 0.5f, tickPaint)
+            val useBarCache = enableStaticCache && abs(kickScale - 1f) < 0.0005f
+            val cachedBar = if (useBarCache) getOrBuildStaticBarBitmap(barW, primary) else null
+            if (cachedBar != null) {
+                bitmapBlitPaint.alpha = (255f * ambientMul).roundToInt().coerceIn(0, 255)
+                canvas.drawBitmap(cachedBar, cx - cachedBar.width * 0.5f, y - cachedBar.height * 0.5f, bitmapBlitPaint)
+            } else {
+                drawStaticLandscapeTicks(canvas, left, y, barW, primary, ambientMul)
             }
 
             // HW-42: Draw lap marker dots on linear chrono bar too
@@ -375,7 +418,7 @@ class ChronoDialRenderer(
                 val markerY = y - 6.5f * density
                 for (i in 0 until cachedLapCount) {
                     val isLatest = (i == cachedLapCount - 1)
-                    dotPaint.color = if (isLatest) accent else withAlpha(primary, 0.65f)
+                    dotPaint.color = if (isLatest) withAlpha(accent, ambientMul) else withAlpha(primary, 0.65f * ambientMul)
                     val dotR = (if (isLatest) 2.8f else 1.7f) * density
                     canvas.drawCircle(left + barW * cachedLapFrac[i], markerY, dotR, dotPaint)
                 }
@@ -386,11 +429,11 @@ class ChronoDialRenderer(
             val showProgress = snapshot.mode != AppMode.STOPWATCH || snapshot.totalElapsedNanos > 0L || snapshot.state == RunState.PRESTART
             if (showProgress && progress > 0.0005f) {
                 ringPaint.strokeWidth = (2.2f + chronoPulse * 2f) * density
-                ringPaint.color = accent
+                ringPaint.color = withAlpha(accent, ambientMul)
                 canvas.drawLine(left, y, px, y, ringPaint)
             }
             if (showProgress) {
-                dotPaint.color = accent
+                dotPaint.color = withAlpha(accent, ambientMul)
                 canvas.drawCircle(px, y, 3.2f * density, dotPaint)
             }
         }
@@ -406,29 +449,51 @@ class ChronoDialRenderer(
         }
     }
 
-    private fun drawSwissChronoRing(
-        canvas: Canvas,
-        cx: Float,
-        cy: Float,
-        radius: Float,
-        s: AppSettings,
-        snapshot: ChronoRenderSnapshot,
-        primary: Int,
-        accent: Int
-    ) {
-        val outerR = radius
-        val pulseBoost = chronoPulse
-
-        // 1. Hairline base ring
-        ringPaint.strokeWidth = (0.9f + pulseBoost * 1.9f) * density
-        ringPaint.color = if (pulseBoost > 0.02f) {
-            blendColor(withAlpha(primary, 0.14f), accent, pulseBoost * 0.85f)
-        } else {
-            withAlpha(primary, 0.13f)
+    private fun drawStaticLandscapeTicks(canvas: Canvas, left: Float, y: Float, barW: Float, primary: Int, alphaScale: Float) {
+        tickPaint.strokeWidth = 1f * density
+        for (i in 0..60) {
+            val tx = left + (barW * i / 60f)
+            val major = (i % 5 == 0)
+            val th = if (major) 7.5f * density else 3.5f * density
+            tickPaint.color = withAlpha(primary, (if (major) 0.44f else 0.18f) * alphaScale)
+            canvas.drawLine(tx, y - th * 0.5f, tx, y + th * 0.5f, tickPaint)
         }
+    }
+
+    private fun getOrBuildStaticBarBitmap(barW: Float, primary: Int): Bitmap? {
+        val padPx = ceil(4f * density).toInt()
+        val bw = (ceil(barW).toInt() + padPx * 2).coerceAtLeast(1)
+        val bh = (ceil(12f * density).toInt() + padPx * 2).coerceAtLeast(1)
+        if (bw > 2400 || bh > 256) return null
+        val existing = staticBarBitmap
+        if (existing != null && !existing.isRecycled &&
+            cachedBarW == bw && cachedBarH == bh &&
+            cachedBarPrimary == primary && cachedBarDensity == density
+        ) {
+            return existing
+        }
+        existing?.recycle()
+        return try {
+            val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            val offCanvas = Canvas(bmp)
+            drawStaticLandscapeTicks(offCanvas, (bw - barW) * 0.5f, bh * 0.5f, barW, primary, 1f)
+            staticBarBitmap = bmp
+            cachedBarW = bw
+            cachedBarH = bh
+            cachedBarPrimary = primary
+            cachedBarDensity = density
+            bmp
+        } catch (_: OutOfMemoryError) {
+            staticBarBitmap = null
+            null
+        }
+    }
+
+    private fun drawStaticRingAndTicks(canvas: Canvas, cx: Float, cy: Float, outerR: Float, primary: Int, alphaScale: Float) {
+        ringPaint.strokeWidth = 0.9f * density
+        ringPaint.color = withAlpha(primary, 0.13f * alphaScale)
         canvas.drawCircle(cx, cy, outerR, ringPaint)
 
-        // 2. 60 precision ticks via precomputed LUT (scaled cleanly for compact preview sizes)
         val ringScale = (outerR / (130f * density)).coerceIn(0.45f, 1.15f)
         val majorLen = 10.0f * density * ringScale
         val minorLen = 4.8f * density * ringScale
@@ -438,7 +503,6 @@ class ChronoDialRenderer(
             val sinA = SIN_60[i]
             val isCardinal = (i % 15 == 0)
             val isMajor = (i % 5 == 0)
-
             val len = when {
                 isCardinal -> majorLen * 1.30f
                 isMajor -> majorLen
@@ -454,13 +518,101 @@ class ChronoDialRenderer(
                 isMajor -> 0.46f
                 else -> 0.20f
             }
-            tickPaint.color = if (pulseBoost > 0.05f && isMajor) {
-                blendColor(withAlpha(primary, alpha), accent, pulseBoost * 0.78f)
-            } else {
-                withAlpha(primary, alpha)
-            }
+            tickPaint.color = withAlpha(primary, alpha * alphaScale)
             val rInner = rOuter - len
             canvas.drawLine(cx + cosA * rOuter, cy + sinA * rOuter, cx + cosA * rInner, cy + sinA * rInner, tickPaint)
+        }
+    }
+
+    private fun getOrBuildStaticRingBitmap(outerR: Float, primary: Int): Bitmap? {
+        val padPx = ceil(4f * density).toInt()
+        val dimPx = (ceil(outerR * 2f).toInt() + padPx * 2).coerceAtLeast(1)
+        if (dimPx > 2048) return null
+        val existing = staticRingBitmap
+        if (existing != null && !existing.isRecycled &&
+            cachedRingPx == dimPx && cachedRingPrimary == primary && cachedRingDensity == density
+        ) {
+            return existing
+        }
+        existing?.recycle()
+        return try {
+            val bmp = Bitmap.createBitmap(dimPx, dimPx, Bitmap.Config.ARGB_8888)
+            val offCanvas = Canvas(bmp)
+            val half = dimPx * 0.5f
+            drawStaticRingAndTicks(offCanvas, half, half, outerR, primary, 1f)
+            staticRingBitmap = bmp
+            cachedRingPx = dimPx
+            cachedRingPrimary = primary
+            cachedRingDensity = density
+            bmp
+        } catch (_: OutOfMemoryError) {
+            staticRingBitmap = null
+            null
+        }
+    }
+
+    private fun drawSwissChronoRing(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        s: AppSettings,
+        snapshot: ChronoRenderSnapshot,
+        primary: Int,
+        accent: Int,
+        ambientMul: Float
+    ) {
+        val outerR = radius
+        val pulseBoost = chronoPulse
+        val ringScale = (outerR / (130f * density)).coerceIn(0.45f, 1.15f)
+        val majorLen = 10.0f * density * ringScale
+
+        // 1 & 2. Hairline base ring + 60 ticks: single GPU quad blit when static (61 draw calls -> 1!)
+        val canUseStaticCache = enableStaticCache &&
+            pulseBoost <= 0.01f &&
+            abs(mechanicalKickSpring.value - 1f) < 0.0005f
+        val cachedBmp = if (canUseStaticCache) getOrBuildStaticRingBitmap(outerR, primary) else null
+
+        if (cachedBmp != null) {
+            bitmapBlitPaint.alpha = (255f * ambientMul).roundToInt().coerceIn(0, 255)
+            canvas.drawBitmap(cachedBmp, cx - cachedBmp.width * 0.5f, cy - cachedBmp.height * 0.5f, bitmapBlitPaint)
+        } else if (pulseBoost <= 0.01f) {
+            drawStaticRingAndTicks(canvas, cx, cy, outerR, primary, ambientMul)
+        } else {
+            ringPaint.strokeWidth = (0.9f + pulseBoost * 1.9f) * density
+            ringPaint.color = blendColor(withAlpha(primary, 0.14f), accent, pulseBoost * 0.85f)
+            canvas.drawCircle(cx, cy, outerR, ringPaint)
+
+            val minorLen = 4.8f * density * ringScale
+            val rOuter = outerR - 1.5f * density
+            for (i in 0 until 60) {
+                val cosA = COS_60[i]
+                val sinA = SIN_60[i]
+                val isCardinal = (i % 15 == 0)
+                val isMajor = (i % 5 == 0)
+                val len = when {
+                    isCardinal -> majorLen * 1.30f
+                    isMajor -> majorLen
+                    else -> minorLen
+                }
+                tickPaint.strokeWidth = when {
+                    isCardinal -> 1.75f * density
+                    isMajor -> 1.25f * density
+                    else -> 0.85f * density
+                }
+                val alpha = when {
+                    isCardinal -> 0.82f
+                    isMajor -> 0.46f
+                    else -> 0.20f
+                }
+                tickPaint.color = if (pulseBoost > 0.05f && isMajor) {
+                    blendColor(withAlpha(primary, alpha), accent, pulseBoost * 0.78f)
+                } else {
+                    withAlpha(primary, alpha)
+                }
+                val rInner = rOuter - len
+                canvas.drawLine(cx + cosA * rOuter, cy + sinA * rOuter, cx + cosA * rInner, cy + sinA * rInner, tickPaint)
+            }
         }
 
         // 3. Sweep progress arc (HW-45: skip 0-degree arc to prevent stray Cap.ROUND dot at 12 o'clock)
@@ -472,12 +624,12 @@ class ChronoDialRenderer(
             if (snapshot.mode == AppMode.STOPWATCH && snapshot.state != RunState.PRESTART) {
                 if (snapshot.totalElapsedNanos > 0L) {
                     ringPaint.strokeWidth = (2.1f + pulseBoost * 2.2f) * density
-                    ringPaint.color = withAlpha(accent, 0.30f + activeSpring.value * 0.34f)
+                    ringPaint.color = withAlpha(accent, (0.30f + activeSpring.value * 0.34f) * ambientMul)
                     canvas.drawArc(arcRect, -90f, sweepDeg, false, ringPaint)
                 }
             } else {
                 ringPaint.strokeWidth = (2.4f + pulseBoost * 2.2f) * density
-                ringPaint.color = accent
+                ringPaint.color = withAlpha(accent, ambientMul)
                 canvas.drawArc(arcRect, -90f, sweepDeg, false, ringPaint)
             }
         }
@@ -489,7 +641,7 @@ class ChronoDialRenderer(
             val markerR = outerR + 5.8f * density
             for (i in 0 until cachedLapCount) {
                 val isLatest = (i == cachedLapCount - 1)
-                dotPaint.color = if (isLatest) accent else withAlpha(primary, 0.65f)
+                dotPaint.color = if (isLatest) withAlpha(accent, ambientMul) else withAlpha(primary, 0.65f * ambientMul)
                 val dotR = (if (isLatest) 3.1f else 1.8f) * density
                 canvas.drawCircle(
                     cx + cachedLapCos[i] * markerR,
@@ -507,7 +659,7 @@ class ChronoDialRenderer(
 
         val handOuter = outerR + 3.8f * density
         val handInner = outerR - majorLen * 1.52f
-        val activeGlow = 0.58f + 0.42f * activeSpring.value
+        val activeGlow = (0.58f + 0.42f * activeSpring.value) * ambientMul
 
         handPaint.strokeWidth = (2.7f + pulseBoost * 1.1f) * density
         handPaint.color = withAlpha(accent, activeGlow)
@@ -588,7 +740,7 @@ class ChronoDialRenderer(
     }
 
     /**
-     * Zero-allocation CharArray rendering with constant-width '0' template centering & height cap (HW-38, HW-39, HW-40).
+     * Zero-allocation CharArray rendering with HarfBuzz measureText() + FontMetrics caching (0 shaping probes/frame).
      */
     private fun drawTimeReadout(
         canvas: Canvas,
@@ -608,30 +760,75 @@ class ChronoDialRenderer(
         val fLen = currentBuf.fracLen
 
         val rawBase = (if (isGiant) 98f else 58f) * density * s.timeScale
-        // HW-39: Constrain by maxHeight as well as maxWidth so preview & compact landscape never collide
-        val heightCap = (maxHeight * 0.92f).coerceAtLeast(16f * density)
-        val baseSize = min(rawBase, heightCap)
-        mainTextPaint.textSize = baseSize
-        fracTextPaint.textSize = baseSize * s.decimalScaleRatio
-
+        var layoutSig = (mLen shl 16) or (fLen shl 8) or (cachedFontVersion and 0xFF)
         for (i in 0 until mLen) {
             val ch = currentBuf.mainChars[i]
-            sampleMainChars[i] = if (ch in '0'..'9') '0' else ch
-        }
-        for (i in 0 until fLen) {
-            val ch = currentBuf.fracChars[i]
-            sampleFracChars[i] = if (ch in '0'..'9') '0' else ch
+            if (ch !in '0'..'9') {
+                layoutSig = layoutSig xor ((ch.code and 0xFF) shl ((i and 3) * 8))
+            }
         }
 
-        var templateMainW = mainTextPaint.measureText(sampleMainChars, 0, mLen)
-        var templateFracW = if (fLen > 0) fracTextPaint.measureText(sampleFracChars, 0, fLen) else 0f
-        val sampleW = templateMainW + templateFracW
-        if (sampleW > maxWidth && sampleW > 1f) {
-            val shrink = maxWidth / sampleW
-            mainTextPaint.textSize = baseSize * shrink
-            fracTextPaint.textSize = baseSize * s.decimalScaleRatio * shrink
-            templateMainW *= shrink
-            templateFracW *= shrink
+        val cacheHit = layoutSig == cachedLayoutSig &&
+            maxWidth == cachedLayoutMaxW &&
+            maxHeight == cachedLayoutMaxH &&
+            rawBase == cachedLayoutRawBase &&
+            s.decimalScaleRatio == cachedLayoutDecRatio
+
+        val templateMainW: Float
+        val templateFracW: Float
+        val fmAscent: Float
+        val fmDescent: Float
+
+        if (cacheHit) {
+            mainTextPaint.textSize = cachedMainTextSize
+            fracTextPaint.textSize = cachedFracTextSize
+            templateMainW = cachedTemplateMainW
+            templateFracW = cachedTemplateFracW
+            fmAscent = cachedFmAscent
+            fmDescent = cachedFmDescent
+        } else {
+            val heightCap = (maxHeight * 0.92f).coerceAtLeast(16f * density)
+            val baseSize = min(rawBase, heightCap)
+            mainTextPaint.textSize = baseSize
+            fracTextPaint.textSize = baseSize * s.decimalScaleRatio
+
+            for (i in 0 until mLen) {
+                val ch = currentBuf.mainChars[i]
+                sampleMainChars[i] = if (ch in '0'..'9') '0' else ch
+            }
+            for (i in 0 until fLen) {
+                val ch = currentBuf.fracChars[i]
+                sampleFracChars[i] = if (ch in '0'..'9') '0' else ch
+            }
+
+            var mw = mainTextPaint.measureText(sampleMainChars, 0, mLen)
+            var fw = if (fLen > 0) fracTextPaint.measureText(sampleFracChars, 0, fLen) else 0f
+            val sampleW = mw + fw
+            if (sampleW > maxWidth && sampleW > 1f) {
+                val shrink = maxWidth / sampleW
+                mainTextPaint.textSize = baseSize * shrink
+                fracTextPaint.textSize = baseSize * s.decimalScaleRatio * shrink
+                mw *= shrink
+                fw *= shrink
+            }
+            mainTextPaint.getFontMetrics(reusableFm)
+
+            cachedLayoutSig = layoutSig
+            cachedLayoutMaxW = maxWidth
+            cachedLayoutMaxH = maxHeight
+            cachedLayoutRawBase = rawBase
+            cachedLayoutDecRatio = s.decimalScaleRatio
+            cachedMainTextSize = mainTextPaint.textSize
+            cachedFracTextSize = fracTextPaint.textSize
+            cachedTemplateMainW = mw
+            cachedTemplateFracW = fw
+            cachedFmAscent = reusableFm.ascent
+            cachedFmDescent = reusableFm.descent
+
+            templateMainW = mw
+            templateFracW = fw
+            fmAscent = reusableFm.ascent
+            fmDescent = reusableFm.descent
         }
 
         // Days badge only when DAYS_AND_HOURS > 0 days
@@ -642,18 +839,16 @@ class ChronoDialRenderer(
         }
 
         val mainColor = if (snapshot.isOvertime) accent else primary
-        mainTextPaint.getFontMetrics(reusableFm)
-        val baseline = cy - (reusableFm.ascent + reusableFm.descent) * 0.5f
+        val baseline = cy - (fmAscent + fmDescent) * 0.5f
 
-        // HW-40: Center using constant-width '0' template (zero horizontal jitter + half HarfBuzz measureText calls)
+        // Center using constant-width '0' template (zero horizontal jitter)
         val startX = cx - (templateMainW + templateFracW) * 0.5f
 
         if (s.digitRollTransition && rollProgress < 1f && rollOutLen > 0) {
             val ease = 1f - (1f - rollProgress) * (1f - rollProgress)
             val slideDist = mainTextPaint.textSize * 0.24f
-            // HW-37: Clip roll band cleanly and align old digits even across width jumps (59:59 -> 01:00:00)
-            val clipTop = baseline + reusableFm.ascent - 2f * density
-            val clipBot = baseline + reusableFm.descent + 2f * density
+            val clipTop = baseline + fmAscent - 2f * density
+            val clipBot = baseline + fmDescent + 2f * density
             canvas.save()
             canvas.clipRect(cx - maxWidth * 0.6f, clipTop, cx + maxWidth * 0.6f, clipBot)
             val outX = if (rollOutLen == mLen) {
@@ -699,7 +894,7 @@ class ChronoDialRenderer(
      */
     private fun drawPerfHud(canvas: Canvas, w: Float, h: Float, primary: Int) {
         hudPaint.textSize = 9.5f * density
-        hudPaint.color = withAlpha(primary, 0.42f)
+        hudPaint.color = withAlpha(primary, if (ambientDimmed) 0.28f else 0.42f)
 
         val buf = perfHudChars
         var p = 0
@@ -716,7 +911,7 @@ class ChronoDialRenderer(
         p = writeAsciiInto(buf, p, " ms · ")
         val hzInt = if (displayRefreshHz.isFinite()) displayRefreshHz.roundToInt().coerceIn(1, 999) else 60
         p = writeIntInto(buf, p, hzInt)
-        p = writeAsciiInto(buf, p, "Hz HW")
+        p = writeAsciiInto(buf, p, if (ambientDimmed) "Hz ECO" else "Hz HW")
 
         canvas.drawText(buf, 0, p, w * 0.5f, h - 8f * density, hudPaint)
     }
@@ -756,10 +951,10 @@ class ChronoDialRenderer(
         cachedFontChoice = s.fontChoice
         cachedFontWeight = s.fontWeight
         cachedLetterSpacing = s.letterSpacingEm
+        cachedFontVersion++
 
         mainTextPaint.typeface = fontManager.getTypeface(s.fontChoice, s.fontWeight, 32)
         mainTextPaint.letterSpacing = s.letterSpacingEm
-        // HW-44: Never let fracWeight exceed main fontWeight when user selects light weights (< 210)
         val fracWeight = (s.fontWeight - 60).coerceIn(100, s.fontWeight)
         fracTextPaint.typeface = fontManager.getTypeface(s.fontChoice, fracWeight, 24)
         fracTextPaint.letterSpacing = s.letterSpacingEm * 0.6f

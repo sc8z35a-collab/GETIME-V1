@@ -134,10 +134,24 @@ class GetimeApp : Application(), ChronoListener {
         }
     }
 
+    private var lastOsSyncedSettings: AppSettings? = null
+
     private fun onSettingsUpdated(newSettings: AppSettings) {
         engine.onSettingsChanged(newSettings)
+        val prev = lastOsSyncedSettings
+        // Skip OS-level Widget/Alarm/Notification Binder IPCs when only local UI sliders changed
+        val affectsOs = prev == null ||
+            prev.activeAccentColor != newSettings.activeAccentColor ||
+            prev.liveUpdatesEnabled != newSettings.liveUpdatesEnabled ||
+            prev.precisionMode != newSettings.precisionMode ||
+            prev.timerDurationSeconds != newSettings.timerDurationSeconds ||
+            prev.timerAllowOvertime != newSettings.timerAllowOvertime ||
+            prev.intervalConfig != newSettings.intervalConfig ||
+            prev.milestone != newSettings.milestone
+        if (!affectsOs) return
+        lastOsSyncedSettings = newSettings
         mainHandler.removeCallbacks(coalescedStateSyncRunnable)
-        mainHandler.post(coalescedStateSyncRunnable)
+        mainHandler.postDelayed(coalescedStateSyncRunnable, 120L)
     }
 
     private fun createNotificationChannel() {

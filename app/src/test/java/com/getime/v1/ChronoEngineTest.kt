@@ -616,5 +616,57 @@ class ChronoEngineTest {
         assertEquals("INT", com.getime.v1.ui.sheet.HistoryDialog.displayTitle(legacyInt))
         assertEquals("朝ラン 5km", com.getime.v1.ui.sheet.HistoryDialog.displayTitle(custom))
     }
+
+    // --- v2.3.0 Ultra Energy Saver Adaptive Cadence Tests ---
+
+    @Test
+    fun adaptivePowerCadenceTiersAndDeadlineClamping_v23() {
+        val policy = com.getime.v1.hardware.PowerCadencePolicy
+
+        // Idle & Paused (settled) -> 0Hz completely parked
+        assertEquals(0f, policy.targetDialFps(RunState.IDLE, PrecisionMode.MILLISECONDS, true, false, false, false, 120f), 0f)
+        assertEquals(0f, policy.targetDialFps(RunState.PAUSED, PrecisionMode.MILLISECONDS, true, false, false, false, 120f), 0f)
+
+        // Tactile spring animation burst -> full 120Hz (capped to 60Hz in Battery Saver)
+        assertEquals(120f, policy.targetDialFps(RunState.RUNNING, PrecisionMode.MILLISECONDS, true, true, false, false, 120f), 0f)
+        assertEquals(60f, policy.targetDialFps(RunState.RUNNING, PrecisionMode.MILLISECONDS, true, true, false, true, 120f), 0f)
+
+        // Steady-state running steps down automatically to minimum clean cadence
+        assertEquals(1f, policy.targetDialFps(RunState.RUNNING, PrecisionMode.SECONDS, true, false, false, false, 120f), 0f)
+        assertEquals(10f, policy.targetDialFps(RunState.RUNNING, PrecisionMode.TENTHS, false, false, false, false, 120f), 0f)
+        assertEquals(20f, policy.targetDialFps(RunState.RUNNING, PrecisionMode.TENTHS, true, false, false, false, 120f), 0f)
+        assertEquals(60f, policy.targetDialFps(RunState.RUNNING, PrecisionMode.MILLISECONDS, true, false, false, false, 120f), 0f)
+        assertEquals(30f, policy.targetDialFps(RunState.RUNNING, PrecisionMode.MILLISECONDS, true, false, false, true, 120f), 0f)
+        assertEquals(15f, policy.targetDialFps(RunState.RUNNING, PrecisionMode.MILLISECONDS, true, false, true, false, 120f), 0f)
+
+        // Phase-locked 1Hz sleep for Stopwatch: at 12.002s, sleeps 999ms (lands at 13.001s)
+        val swDelay = policy.computeLowPowerDelayMs(
+            targetFps = 1f,
+            mode = AppMode.STOPWATCH,
+            displayNanos = 12_002_000_000L,
+            isOvertime = false,
+            nowElapsedNanos = 100_000_000_000L,
+            nextDeadlineElapsedNanos = null
+        )
+        assertEquals(999L, swDelay)
+
+        // Imminent Timer deadline (120ms away) overrides 1Hz cadence so 00:00 hits with 0ms lag!
+        val tmrDeadlineDelay = policy.computeLowPowerDelayMs(
+            targetFps = 1f,
+            mode = AppMode.TIMER,
+            displayNanos = 800_000_000L,
+            isOvertime = false,
+            nowElapsedNanos = 100_000_000_000L,
+            nextDeadlineElapsedNanos = 100_120_000_000L
+        )
+        assertEquals(120L, tmrDeadlineDelay)
+
+        // Overlay cadence & default 45s auto-dim
+        assertEquals(1f, policy.targetOverlayFps(RunState.RUNNING, PrecisionMode.SECONDS, false, false), 0f)
+        assertEquals(20f, policy.targetOverlayFps(RunState.RUNNING, PrecisionMode.MILLISECONDS, false, false), 0f)
+        assertEquals(10f, policy.targetOverlayFps(RunState.RUNNING, PrecisionMode.MILLISECONDS, false, true), 0f)
+        assertEquals(45, AppSettings().autoDimAfterSeconds)
+    }
 }
+
 

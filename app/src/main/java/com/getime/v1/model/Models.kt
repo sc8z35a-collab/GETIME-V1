@@ -194,7 +194,7 @@ data class AppSettings(
     // OS Integration & Display protection & Telemetry HUD (5-3)
     val liveUpdatesEnabled: Boolean = true,
     val keepScreenOnWhileRunning: Boolean = true,
-    val autoDimAfterSeconds: Int = 0,
+    val autoDimAfterSeconds: Int = 45,
     val amoledPixelShift: Boolean = true,
     val showPerfHud: Boolean = false,
     val floatingPillAlpha: Float = 0.88f,
