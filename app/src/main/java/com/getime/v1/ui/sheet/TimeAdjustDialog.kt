@@ -1,14 +1,13 @@
 package com.getime.v1.ui.sheet
 
-import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
+import android.content.res.ColorStateList
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.*
@@ -22,16 +21,10 @@ import com.getime.v1.ui.MainActivity
 import kotlin.math.roundToInt
 
 /**
- * Simplified tactile stepper TimeAdjustDialog.
- * Fixes UI-044..UI-054:
- * - Dynamic WindowInsets + landscape-safe max height
- * - Live ChronoListener + 200ms running ticker so readout never displays frozen "現在の停止タイム" while RUNNING
- * - Non-destructive Timer & Interval editing (adjusts active countdown via adjustTimeNanos or confirms preset reset;
- *   Interval sliders update bigDisplayCard live and commit on release without wiping active workouts per pixel)
- * - In-place bigDisplayCard updates instead of full content.removeAllViews() rebuild on every stepper tap
- * - Balanced 2x3 stepper grid prevents label wrapping/clipping on narrow widths & large font scales
- * - Clean 1s clamp recovery (1s + 10s -> 10s, not 11s), paused lap-split floor feedback & sub-second readout
- * - Reconciles engine immediately on timerAllowOvertime toggle; single-line auto-fitted bigDisplayCard
+ * Ultra-minimal v2.2.0 TimeAdjustDialog (TMR & INT ONLY — SW adjustment panel completely removed).
+ * - TMR: ONLY 1m / 5m / 10m steppers (-10m/-5m/-1m & +1m/+5m/+10m). No quick presets, no prestart, no overtime toggle (always ON).
+ * - INT: WORK up to 1800s (30m) & REST up to 1800s (30m) with 5s-step SeekBar + inline -1m/+1m chips + セット数.
+ *        No interval presets, no prestart, no autoContinue toggle (always ON).
  */
 class TimeAdjustDialog(
     context: Context,
@@ -45,10 +38,8 @@ class TimeAdjustDialog(
 
     private var bigCardLabelTv: TextView? = null
     private var bigCardValueTv: TextView? = null
-    private var offsetResetBtn: TextView? = null
     private var lastRenderedMode: AppMode? = null
     private var lastRenderedState: RunState? = null
-    private var activeConfirmDialog: AlertDialog? = null
 
     private val liveTicker = object : Runnable {
         override fun run() {
@@ -82,6 +73,10 @@ class TimeAdjustDialog(
 
     override fun onStart() {
         super.onStart()
+        if (app.engine.currentMode() == AppMode.STOPWATCH) {
+            dismiss()
+            return
+        }
         val maxH = (context.resources.displayMetrics.heightPixels * 0.85f).roundToInt()
         window?.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
         window?.setGravity(Gravity.BOTTOM)
@@ -97,7 +92,6 @@ class TimeAdjustDialog(
 
     override fun onStop() {
         mainHandler.removeCallbacksAndMessages(null)
-        dismissChildDialog()
         try {
             app.engine.removeListener(this)
         } catch (_: Exception) {
@@ -106,22 +100,13 @@ class TimeAdjustDialog(
         super.onStop()
     }
 
-    override fun dismiss() {
-        dismissChildDialog()
-        super.dismiss()
-    }
-
-    private fun dismissChildDialog() {
-        try {
-            activeConfirmDialog?.dismiss()
-        } catch (_: Exception) {
-        }
-        activeConfirmDialog = null
-    }
-
     override fun onStateChanged(snapshot: ChronoSnapshot) {
         mainHandler.post {
             if (!isShowing) return@post
+            if (snapshot.mode == AppMode.STOPWATCH) {
+                dismiss()
+                return@post
+            }
             if (snapshot.mode != lastRenderedMode || snapshot.state != lastRenderedState) {
                 renderStructure()
             } else {
@@ -148,9 +133,14 @@ class TimeAdjustDialog(
         lastRenderedMode = snap.mode
         lastRenderedState = snap.state
 
+        if (snap.mode == AppMode.STOPWATCH) {
+            content.removeAllViews()
+            if (isShowing) dismiss()
+            return
+        }
+
         bigCardLabelTv = null
         bigCardValueTv = null
-        offsetResetBtn = null
         content.removeAllViews()
 
         val header = LinearLayout(context).apply {
@@ -159,7 +149,7 @@ class TimeAdjustDialog(
             setPadding(0, 0, 0, UiKit.dp(context, 12f))
         }
         header.addView(TextView(context).apply {
-            text = "${snap.mode.shortLabel} · 調整"
+            text = "${snap.mode.shortCode} · 調整"
             textSize = 12f
             letterSpacing = 0.16f
             setTextColor(accent)
@@ -170,21 +160,10 @@ class TimeAdjustDialog(
         content.addView(header)
 
         when (snap.mode) {
-            AppMode.STOPWATCH -> renderStopwatchPanel(settings, snap, accent)
-            AppMode.TIMER -> renderTimerPanel(settings, snap, accent)
+            AppMode.TIMER -> renderTimerPanel(snap, accent)
             AppMode.INTERVAL -> renderIntervalPanel(settings, snap, accent)
+            AppMode.STOPWATCH -> {}
         }
-
-        content.addView(
-            UiKit.optionChipsRow(
-                context, app, "開始前カウントダウン (プレスタート)",
-                listOf(0 to "OFF", 3 to "3秒", 5 to "5秒", 10 to "10秒"),
-                settings.prestartSeconds, accent
-            ) { sec ->
-                app.settingsStore.update { it.copy(prestartSeconds = sec) }
-                onApplied()
-            }
-        )
     }
 
     private fun updateBigDisplayInPlace(snap: ChronoSnapshot) {
@@ -193,30 +172,6 @@ class TimeAdjustDialog(
         val settings = app.settingsStore.current
 
         when (snap.mode) {
-            AppMode.STOPWATCH -> {
-                when (snap.state) {
-                    RunState.IDLE -> {
-                        labelTv.text = "開始オフセット"
-                        valueTv.text = TimeFormatter.formatCompact(
-                            settings.startOffsetSeconds * TimeFormatter.NANOS_PER_SECOND,
-                            PrecisionMode.SECONDS
-                        )
-                        offsetResetBtn?.visibility = if (settings.startOffsetSeconds > 0L) View.VISIBLE else View.GONE
-                    }
-                    RunState.PAUSED -> {
-                        labelTv.text = "現在の停止タイム"
-                        valueTv.text = TimeFormatter.formatCompact(snap.displayNanos, PrecisionMode.HUNDREDTHS)
-                    }
-                    RunState.PRESTART -> {
-                        labelTv.text = "準備カウントダウン中"
-                        valueTv.text = TimeFormatter.formatCompact(snap.displayNanos, PrecisionMode.SECONDS, roundUpForCountdown = true)
-                    }
-                    else -> {
-                        labelTv.text = "計測中（STOP後に手動補正可）"
-                        valueTv.text = TimeFormatter.formatCompact(snap.displayNanos, PrecisionMode.TENTHS)
-                    }
-                }
-            }
             AppMode.TIMER -> {
                 when (snap.state) {
                     RunState.IDLE -> {
@@ -233,7 +188,11 @@ class TimeAdjustDialog(
                     }
                     else -> {
                         labelTv.text = if (snap.isOvertime) "超過計測中（STOP後に補正可）" else "カウントダウン中（STOP後に補正可）"
-                        valueTv.text = TimeFormatter.formatCompact(snap.displayNanos, PrecisionMode.SECONDS, roundUpForCountdown = !snap.isOvertime)
+                        valueTv.text = TimeFormatter.formatCompact(
+                            snap.displayNanos,
+                            PrecisionMode.SECONDS,
+                            roundUpForCountdown = !snap.isOvertime
+                        )
                     }
                 }
             }
@@ -241,84 +200,17 @@ class TimeAdjustDialog(
                 val cfg = settings.intervalConfig
                 val setLabel = if (cfg.totalSets == 0) "∞" else "${cfg.totalSets}"
                 labelTv.text = if (snap.state == RunState.IDLE) "インターバル設定" else "インターバル（次回リセットで完全適用）"
-                valueTv.text = "${cfg.workSeconds}s / ${cfg.restSeconds}s  × $setLabel"
+                valueTv.text = formatIntervalSummary(cfg.workSeconds, cfg.restSeconds, setLabel)
             }
+            AppMode.STOPWATCH -> {}
         }
     }
 
-    private fun renderStopwatchPanel(settings: AppSettings, snap: ChronoSnapshot, accent: Int) {
-        content.addView(bigDisplayCard("", "", accent))
-
-        if (snap.state == RunState.IDLE) {
-            content.addView(
-                stepperGrid2x3(
-                    accent,
-                    listOf(-300L to "-5m", -60L to "-1m", -10L to "-10s", 10L to "+10s", 60L to "+1m", 300L to "+5m")
-                ) { delta ->
-                    val next = (app.settingsStore.current.startOffsetSeconds + delta).coerceAtLeast(0L)
-                    app.settingsStore.update { it.copy(startOffsetSeconds = next) }
-                    app.engine.setStartOffsetSeconds(next)
-                    onApplied()
-                    updateBigDisplayInPlace(app.engine.snapshot())
-                }
-            )
-            val resetBtn = UiKit.pillButton(context, app, "オフセットを 00:00 に戻す", false, UiKit.TEXT_SECONDARY) {
-                app.settingsStore.update { it.copy(startOffsetSeconds = 0L) }
-                app.engine.setStartOffsetSeconds(0L)
-                onApplied()
-                updateBigDisplayInPlace(app.engine.snapshot())
-            }.apply {
-                visibility = if (settings.startOffsetSeconds > 0L) View.VISIBLE else View.GONE
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = UiKit.dp(context, 10f)
-                }
-            }
-            offsetResetBtn = resetBtn
-            content.addView(resetBtn)
-        } else if (snap.state == RunState.PAUSED) {
-            content.addView(
-                stepperGrid2x3(
-                    accent,
-                    listOf(-60L to "-1m", -10L to "-10s", -1L to "-1s", 1L to "+1s", 10L to "+10s", 60L to "+1m")
-                ) { delta ->
-                    val ok = app.engine.adjustTimeNanos(delta * TimeFormatter.NANOS_PER_SECOND)
-                    if (!ok && delta < 0L && app.engine.currentLaps().isNotEmpty()) {
-                        Toast.makeText(context, "最新ラップ地点より前には戻せません", Toast.LENGTH_SHORT).show()
-                    }
-                    onApplied()
-                    updateBigDisplayInPlace(app.engine.snapshot())
-                }
-            )
-        }
-
-        updateBigDisplayInPlace(snap)
-
-        content.addView(
-            UiKit.toggleRow(
-                context, app, "マイルストーン通知",
-                "指定間隔ごとにリング発光＋X軸2連振動",
-                settings.milestone.enabled, accent
-            ) { on ->
-                app.settingsStore.update { it.copy(milestone = it.milestone.copy(enabled = on)) }
-                onApplied()
-                renderStructure()
-            }
-        )
-        if (settings.milestone.enabled) {
-            content.addView(
-                UiKit.optionChipsRow(
-                    context, app, "通知間隔",
-                    listOf(10 to "10秒", 30 to "30秒", 60 to "1分", 180 to "3分", 300 to "5分", 600 to "10分"),
-                    settings.milestone.intervalSeconds, accent
-                ) { sec ->
-                    app.settingsStore.update { it.copy(milestone = it.milestone.copy(intervalSeconds = sec)) }
-                    onApplied()
-                }
-            )
-        }
-    }
-
-    private fun renderTimerPanel(settings: AppSettings, snap: ChronoSnapshot, accent: Int) {
+    /**
+     * TMR panel (v2.2.0): ONLY 1m / 5m / 10m steppers.
+     * Overtime is always ON by default; quick presets & prestart removed.
+     */
+    private fun renderTimerPanel(snap: ChronoSnapshot, accent: Int) {
         content.addView(bigDisplayCard("", "", accent))
         updateBigDisplayInPlace(snap)
 
@@ -327,17 +219,18 @@ class TimeAdjustDialog(
             content.addView(
                 stepperGrid2x3(
                     accent,
-                    listOf(-300L to "-5m", -60L to "-1m", -10L to "-10s", 10L to "+10s", 60L to "+1m", 300L to "+5m")
+                    listOf(
+                        -600L to "-10m", -300L to "-5m", -60L to "-1m",
+                        60L to "+1m", 300L to "+5m", 600L to "+10m"
+                    )
                 ) { delta ->
                     val curState = app.engine.currentState()
                     if (curState == RunState.IDLE) {
                         val cur = app.settingsStore.current.timerDurationSeconds
-                        // UI-051: Clean snap from 1s floor (+10s -> 10s, +1m -> 60s, not :x1)
-                        val next = if (cur == 1L && delta >= 10L) delta else (cur + delta).coerceAtLeast(1L)
+                        val next = (cur + delta).coerceIn(MIN_TIMER_IDLE_SECONDS, AppSettings.MAX_DURATION_SECONDS)
                         app.settingsStore.update { it.copy(timerDurationSeconds = next) }
                         app.engine.syncModeConfigFromSettings()
                     } else {
-                        // UI-046: Adjust remaining time non-destructively when paused/finished
                         app.engine.adjustTimeNanos(delta * TimeFormatter.NANOS_PER_SECOND)
                     }
                     onApplied()
@@ -345,89 +238,59 @@ class TimeAdjustDialog(
                 }
             )
         }
-
-        content.addView(
-            UiKit.optionChipsRow(
-                context, app, "クイックプリセット",
-                listOf(60L to "1分", 180L to "3分", 300L to "5分", 600L to "10分", 1500L to "25分", 3600L to "60分"),
-                settings.timerDurationSeconds, accent
-            ) { sec ->
-                applyTimerPresetSafely(sec)
-            }
-        )
-        content.addView(
-            UiKit.toggleRow(
-                context, app, "時間超過 (Overtime) 継続",
-                "00:00 到達後もマイナス経過をカウント",
-                settings.timerAllowOvertime, accent
-            ) { on ->
-                val updated = app.settingsStore.update { it.copy(timerAllowOvertime = on) }
-                // UI-053: Immediately reconcile running/paused overtime state
-                app.engine.onSettingsChanged(updated)
-                onApplied()
-                updateBigDisplayInPlace(app.engine.snapshot())
-            }
-        )
     }
 
-    private fun applyTimerPresetSafely(sec: Long) {
-        val st = app.engine.currentState()
-        if (st == RunState.IDLE) {
-            app.settingsStore.update { it.copy(timerDurationSeconds = sec) }
-            app.engine.syncModeConfigFromSettings()
-            onApplied()
-            updateBigDisplayInPlace(app.engine.snapshot())
-            return
-        }
-        // UI-046: Confirm before resetting an active/paused timer countdown
-        dismissChildDialog()
-        activeConfirmDialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("プリセットを適用しますか？")
-            .setMessage("進行中のタイマーをリセットして新しい時間に変更します。")
-            .setPositiveButton("適用する") { _, _ ->
-                app.settingsStore.update { it.copy(timerDurationSeconds = sec) }
-                app.engine.reset(force = true)
-                onApplied()
-                renderStructure()
-            }
-            .setNegativeButton("キャンセル", null)
-            .show()
-    }
-
+    /**
+     * INT panel (v2.2.0): WORK 5s..1800s (30m), REST 0s..1800s (30m), セット数 ONLY.
+     * Presets, prestart, and autoContinue toggle removed.
+     */
     private fun renderIntervalPanel(settings: AppSettings, snap: ChronoSnapshot, accent: Int) {
         val cfg = settings.intervalConfig
         content.addView(bigDisplayCard("", "", accent))
         updateBigDisplayInPlace(snap)
 
-        // UI-047: Live-update bigDisplayCard during drag; commit cleanly on release without wiping active runs per pixel
         content.addView(
-            UiKit.sliderRow(
-                context, app, "WORK (ワーク)", { "${it}秒" }, 5, 300, cfg.workSeconds.coerceIn(5, 300), accent,
+            intervalDurationSliderCard(
+                title = "WORK (最大30分)",
+                minSec = 5,
+                maxSec = IntervalConfig.MAX_INTERVAL_PHASE_SECONDS,
+                initialSec = cfg.workSeconds.coerceIn(5, IntervalConfig.MAX_INTERVAL_PHASE_SECONDS),
+                accent = accent,
+                onPreview = { w ->
+                    val cur = app.settingsStore.current.intervalConfig
+                    val setLabel = if (cur.totalSets == 0) "∞" else "${cur.totalSets}"
+                    bigCardValueTv?.text = formatIntervalSummary(w, cur.restSeconds, setLabel)
+                },
                 onCommit = { w ->
                     app.settingsStore.update { it.copy(intervalConfig = it.intervalConfig.copy(workSeconds = w)) }
                     if (app.engine.currentState() == RunState.IDLE) app.engine.syncModeConfigFromSettings()
                     onApplied()
+                    updateBigDisplayInPlace(app.engine.snapshot())
                 }
-            ) { w ->
-                val cur = app.settingsStore.current.intervalConfig
-                val setLabel = if (cur.totalSets == 0) "∞" else "${cur.totalSets}"
-                bigCardValueTv?.text = "${w}s / ${cur.restSeconds}s  × $setLabel"
-            }
+            )
         )
+
         content.addView(
-            UiKit.sliderRow(
-                context, app, "REST (レスト)", { "${it}秒" }, 0, 180, cfg.restSeconds.coerceIn(0, 180), accent,
+            intervalDurationSliderCard(
+                title = "REST (最大30分)",
+                minSec = 0,
+                maxSec = IntervalConfig.MAX_INTERVAL_PHASE_SECONDS,
+                initialSec = cfg.restSeconds.coerceIn(0, IntervalConfig.MAX_INTERVAL_PHASE_SECONDS),
+                accent = accent,
+                onPreview = { r ->
+                    val cur = app.settingsStore.current.intervalConfig
+                    val setLabel = if (cur.totalSets == 0) "∞" else "${cur.totalSets}"
+                    bigCardValueTv?.text = formatIntervalSummary(cur.workSeconds, r, setLabel)
+                },
                 onCommit = { r ->
                     app.settingsStore.update { it.copy(intervalConfig = it.intervalConfig.copy(restSeconds = r)) }
                     if (app.engine.currentState() == RunState.IDLE) app.engine.syncModeConfigFromSettings()
                     onApplied()
+                    updateBigDisplayInPlace(app.engine.snapshot())
                 }
-            ) { r ->
-                val cur = app.settingsStore.current.intervalConfig
-                val setLabel = if (cur.totalSets == 0) "∞" else "${cur.totalSets}"
-                bigCardValueTv?.text = "${cur.workSeconds}s / ${r}s  × $setLabel"
-            }
+            )
         )
+
         content.addView(
             UiKit.optionChipsRow(
                 context, app, "セット数",
@@ -440,56 +303,129 @@ class TimeAdjustDialog(
                 updateBigDisplayInPlace(app.engine.snapshot())
             }
         )
-        content.addView(
-            UiKit.toggleRow(
-                context, app, "フェーズ自動継続",
-                "OFF時はWORK/REST切替ごとに一時停止",
-                cfg.autoContinue, accent
-            ) { auto ->
-                app.settingsStore.update { it.copy(intervalConfig = it.intervalConfig.copy(autoContinue = auto)) }
-                onApplied()
-            }
-        )
-        content.addView(
-            UiKit.optionChipsRow(
-                context, app, "プリセット",
-                listOf(
-                    Triple(20, 10, 8) to "タバタ 20/10×8",
-                    Triple(45, 15, 8) to "HIIT 45/15×8",
-                    Triple(60, 15, 0) to "無限 60/15×∞"
-                ),
-                Triple(cfg.workSeconds, cfg.restSeconds, cfg.totalSets), accent
-            ) { (w, r, sets) ->
-                applyIntervalPresetSafely(w, r, sets)
-            }
-        )
     }
 
-    private fun applyIntervalPresetSafely(w: Int, r: Int, sets: Int) {
-        val st = app.engine.currentState()
-        if (st == RunState.IDLE) {
-            app.settingsStore.update {
-                it.copy(intervalConfig = it.intervalConfig.copy(workSeconds = w, restSeconds = r, totalSets = sets))
-            }
-            app.engine.syncModeConfigFromSettings()
-            onApplied()
-            renderStructure()
-            return
+    /**
+     * Precision 5s-step duration card (5s..1800s / 0s..1800s) with inline -1m / +1m micro-steppers
+     * so both fine short intervals and long 30-minute intervals are effortless to dial in.
+     */
+    private fun intervalDurationSliderCard(
+        title: String,
+        minSec: Int,
+        maxSec: Int,
+        initialSec: Int,
+        accent: Int,
+        onPreview: (Int) -> Unit,
+        onCommit: (Int) -> Unit
+    ): LinearLayout {
+        val stepSec = 5
+        val minStep = (minSec / stepSec).coerceAtLeast(0)
+        val maxStep = (maxSec / stepSec).coerceAtLeast(minStep + 1)
+        var currentSec = initialSec.coerceIn(minSec, maxSec)
+
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(UiKit.dp(context, 12f), UiKit.dp(context, 10f), UiKit.dp(context, 12f), UiKit.dp(context, 10f))
+            background = UiKit.roundedBox(context, UiKit.BG_SURFACE, UiKit.BORDER_HAIRLINE, 12f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = UiKit.dp(context, 7f) }
         }
-        dismissChildDialog()
-        activeConfirmDialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("プリセットを適用しますか？")
-            .setMessage("進行中のインターバルをリセットしてプリセットに変更します。")
-            .setPositiveButton("適用する") { _, _ ->
-                app.settingsStore.update {
-                    it.copy(intervalConfig = it.intervalConfig.copy(workSeconds = w, restSeconds = r, totalSets = sets))
-                }
-                app.engine.reset(force = true)
-                onApplied()
-                renderStructure()
+
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleTv = TextView(context).apply {
+            text = title
+            textSize = 12.5f
+            setTextColor(UiKit.TEXT_PRIMARY)
+            typeface = app.fontManager.uiRegular(500)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val valTv = TextView(context).apply {
+            text = formatDurationJp(currentSec)
+            textSize = 12.5f
+            setTextColor(accent)
+            typeface = app.fontManager.mono(650)
+            fontFeatureSettings = "tnum"
+            setPadding(0, 0, UiKit.dp(context, 8f), 0)
+        }
+
+        lateinit var seek: SeekBar
+
+        fun applySteppedSec(targetSec: Int) {
+            val clamped = targetSec.coerceIn(minSec, maxSec)
+            currentSec = clamped
+            valTv.text = formatDurationJp(clamped)
+            val stepIdx = ((clamped + stepSec / 2) / stepSec).coerceIn(minStep, maxStep)
+            if (seek.progress != stepIdx) {
+                seek.progress = stepIdx
             }
-            .setNegativeButton("キャンセル", null)
-            .show()
+            seek.stateDescription = formatDurationJp(clamped)
+            onPreview(clamped)
+            onCommit(clamped)
+        }
+
+        fun miniChip(label: String, deltaSec: Int): TextView = TextView(context).apply {
+            text = label
+            textSize = 10.5f
+            gravity = Gravity.CENTER
+            minHeight = UiKit.dp(context, 34f)
+            minWidth = UiKit.dp(context, 42f)
+            setTextColor(UiKit.TEXT_PRIMARY)
+            typeface = app.fontManager.mono(600)
+            setPadding(UiKit.dp(context, 8f), UiKit.dp(context, 4f), UiKit.dp(context, 8f), UiKit.dp(context, 4f))
+            background = UiKit.rippleRoundedBox(context, UiKit.BG_CHIP, UiKit.BORDER_HAIRLINE, 14f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = UiKit.dp(context, 5f) }
+            setOnClickListener {
+                applySteppedSec(currentSec + deltaSec)
+                app.hapticEngine.playUiTick(app.settingsStore.current)
+            }
+        }
+
+        header.addView(titleTv)
+        header.addView(valTv)
+        header.addView(miniChip("-1m", -60))
+        header.addView(miniChip("+1m", 60))
+
+        seek = SeekBar(context).apply {
+            min = minStep
+            max = maxStep
+            progress = ((currentSec + stepSec / 2) / stepSec).coerceIn(minStep, maxStep)
+            contentDescription = title
+            stateDescription = formatDurationJp(currentSec)
+            minimumHeight = UiKit.dp(context, 44f)
+            setPadding(UiKit.dp(context, 4f), UiKit.dp(context, 8f), UiKit.dp(context, 4f), UiKit.dp(context, 4f))
+            thumbTintList = ColorStateList.valueOf(accent)
+            progressTintList = ColorStateList.valueOf(accent)
+            progressBackgroundTintList = ColorStateList.valueOf(0x33FFFFFF)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val sec = (p * stepSec).coerceIn(minSec, maxSec)
+                    currentSec = sec
+                    val formatted = formatDurationJp(sec)
+                    valTv.text = formatted
+                    stateDescription = formatted
+                    onPreview(sec)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    val sec = ((sb?.progress ?: minStep) * stepSec).coerceIn(minSec, maxSec)
+                    currentSec = sec
+                    onCommit(sec)
+                }
+            })
+        }
+
+        box.addView(header)
+        box.addView(seek)
+        return box
     }
 
     private fun bigDisplayCard(label: String, value: String, accent: Int): LinearLayout {
@@ -511,7 +447,7 @@ class TimeAdjustDialog(
         }
         val valTv = TextView(context).apply {
             text = value
-            textSize = 28f
+            textSize = 26f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setTextColor(accent)
@@ -526,14 +462,11 @@ class TimeAdjustDialog(
         return card
     }
 
-    /**
-     * UI-050: Balanced 2x3 stepper grid ensures buttons never wrap/clip on narrow widths or 200% font scale.
-     */
     private fun stepperGrid2x3(accent: Int, steps: List<Pair<Long, String>>, onStep: (Long) -> Unit): LinearLayout {
         val grid = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = UiKit.dp(context, 10f)
+                bottomMargin = UiKit.dp(context, 6f)
             }
         }
         val rows = steps.chunked(3)
@@ -556,5 +489,30 @@ class TimeAdjustDialog(
             grid.addView(row)
         }
         return grid
+    }
+
+    private fun formatDurationJp(sec: Int): String {
+        val m = sec / 60
+        val s = sec % 60
+        return when {
+            m > 0 && s == 0 -> "${m}分"
+            m > 0 -> "${m}分${s}秒"
+            else -> "${s}秒"
+        }
+    }
+
+    private fun formatIntervalSummary(workSec: Int, restSec: Int, setLabel: String): String {
+        fun mmss(sec: Int): String {
+            val m = sec / 60
+            val s = sec % 60
+            val ms = if (m < 10) "0$m" else "$m"
+            val ss = if (s < 10) "0$s" else "$s"
+            return "$ms:$ss"
+        }
+        return "${mmss(workSec)} / ${mmss(restSec)}  × $setLabel"
+    }
+
+    companion object {
+        private const val MIN_TIMER_IDLE_SECONDS = 60L // 1m floor for clean 1m/5m/10m stepping
     }
 }

@@ -4,7 +4,6 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -34,17 +33,12 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
- * High-performance HistoryDialog.
- * Fixes UI-064..UI-072 & OS-66:
- * - Opaque Theme.Getime.Sheet + dynamic WindowInsets padding
- * - Tracks and cleanly dismisses all nested AlertDialogs; debounces rapid double-taps
- * - Confirmation dialog before irreversible Delete + vivid red danger button styling
- * - Preserves selectedCompareIds across search/tag filters (supports cross-tag comparison!)
- * - Asynchronous background SQLite execution with 180ms search debounce & stale-result cancellation
- * - Landscape-safe detail dialog with explicit Close button & 200-lap UI preview cap (prevents 10k-lap OOM)
- * - In-place tag chip highlight preserving horizontal scroll position
- * - Guards Compare mode when < 2 sessions exist, strips leading '#' on tag save, distinguishes empty search vs empty history
- * - Zero-alloc GradientDrawable mutation in SessionAdapter, accent-matched selection tint, hasStableIds=true & ellipsize
+ * Ultra-minimal v2.2.0 HistoryDialog:
+ * - Short English mode codes (SW / TMR / INT) for default titles (and legacy auto-title normalization)
+ * - Date & time shown ONLY in the faint bottom subtext line
+ * - 2-session comparison completely removed
+ * - Asynchronous background SQLite execution with 180ms search debounce, stale-result cancellation,
+ *   200-lap preview OOM cap, and confirmed vivid-red Delete
  */
 class HistoryDialog(
     context: Context,
@@ -56,9 +50,6 @@ class HistoryDialog(
 
     private var searchQuery: String = ""
     private var selectedTag: String = ""
-    private var compareMode: Boolean = false
-    private val selectedCompareIds = LinkedHashSet<Long>()
-    private var totalKnownSessionCount: Int = 0
     private var cachedTags: List<String> = emptyList()
     private val tagChipViews = linkedMapOf<String, TextView>()
 
@@ -69,7 +60,6 @@ class HistoryDialog(
     private lateinit var tagScrollRow: LinearLayout
     private lateinit var listView: ListView
     private lateinit var emptyTv: TextView
-    private lateinit var compareBtn: TextView
     private lateinit var adapter: SessionAdapter
 
     init {
@@ -144,26 +134,6 @@ class HistoryDialog(
             typeface = app.fontManager.mono(650)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-
-        compareBtn = UiKit.pillButton(context, app, "2件比較", false, accent) {
-            if (!compareMode && totalKnownSessionCount < 2 && adapter.count < 2) {
-                Toast.makeText(context, "比較には2件以上の履歴が必要です", Toast.LENGTH_SHORT).show()
-                return@pillButton
-            }
-            compareMode = !compareMode
-            selectedCompareIds.clear()
-            updateCompareButtonText()
-            adapter.notifyDataSetChanged()
-            if (compareMode) {
-                Toast.makeText(context, "比較したい記録を2つ選択してください", Toast.LENGTH_SHORT).show()
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = UiKit.dp(context, 8f) }
-        }
-        header.addView(compareBtn)
         header.addView(UiKit.pillButton(context, app, "閉じる", false, accent) { dismiss() })
         root.addView(header)
 
@@ -178,7 +148,6 @@ class HistoryDialog(
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 searchQuery = s?.toString() ?: ""
-                // UI-067: Debounce 180ms + background SQLite query (zero UI-thread jank)
                 pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
                 val task = Runnable { reloadAsync(reloadTags = false) }
                 pendingSearchRunnable = task
@@ -222,62 +191,13 @@ class HistoryDialog(
                 lastItemClickMs = now
                 if (pos !in 0 until this@HistoryDialog.adapter.count) return@setOnItemClickListener
                 val summary = this@HistoryDialog.adapter.getItem(pos)
-                if (compareMode) {
-                    handleComparePick(summary.id)
-                } else {
-                    loadAndShowDetailAsync(summary.id)
-                }
+                loadAndShowDetailAsync(summary.id)
             }
         }
         root.addView(emptyTv)
         root.addView(listView)
 
         setContentView(root)
-    }
-
-    private fun updateCompareButtonText() {
-        val accent = app.settingsStore.current.activeAccentColor
-        compareBtn.text = if (compareMode) "比較(${selectedCompareIds.size}/2)" else "2件比較"
-        compareBtn.isSelected = compareMode
-        compareBtn.background = UiKit.rippleRoundedBox(
-            context,
-            fillColor = if (compareMode) accent else UiKit.BG_CHIP,
-            strokeColor = if (compareMode) accent else UiKit.BORDER_HAIRLINE,
-            radiusDp = 20f
-        )
-        compareBtn.setTextColor(
-            if (compareMode) (if (UiKit.isLight(accent)) Color.BLACK else Color.WHITE)
-            else UiKit.TEXT_PRIMARY
-        )
-    }
-
-    private fun handleComparePick(id: Long) {
-        if (!selectedCompareIds.remove(id)) {
-            selectedCompareIds.add(id)
-        }
-        updateCompareButtonText()
-        adapter.notifyDataSetChanged()
-
-        if (selectedCompareIds.size == 2) {
-            val ids = selectedCompareIds.toList()
-            compareMode = false
-            selectedCompareIds.clear()
-            updateCompareButtonText()
-            adapter.notifyDataSetChanged()
-            dbExecutor.execute {
-                val a = app.historyDb.loadSessionWithLaps(ids[0])
-                val b = app.historyDb.loadSessionWithLaps(ids[1])
-                mainHandler.post {
-                    if (!isShowing) return@post
-                    if (a != null && b != null) {
-                        showComparisonDialog(a, b)
-                    } else {
-                        Toast.makeText(context, "選択した記録を読み込めませんでした", Toast.LENGTH_SHORT).show()
-                        reloadAsync(reloadTags = true)
-                    }
-                }
-            }
-        }
     }
 
     private fun loadAndShowDetailAsync(sessionId: Long) {
@@ -295,36 +215,11 @@ class HistoryDialog(
         }
     }
 
-    private fun showComparisonDialog(a: SessionRecord, b: SessionRecord) {
-        val text = LapAnalyzer.formatComparison(a, b, app.settingsStore.current.precisionMode)
-        val previewText = if (text.length > MAX_PREVIEW_TEXT_CHARS) {
-            text.substring(0, MAX_PREVIEW_TEXT_CHARS) + "\n\n...（表示省略・コピーで全文出力）"
-        } else text
-        val tv = TextView(context).apply {
-            this.text = previewText
-            textSize = 12f
-            typeface = app.fontManager.mono(450)
-            setTextColor(UiKit.TEXT_PRIMARY)
-            val p = UiKit.dp(context, 16f)
-            setPadding(p, p, p, p)
-        }
-        val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("セッション比較")
-            .setView(ScrollView(context).apply { addView(tv) })
-            .setPositiveButton("コピー") { _, _ -> UiKit.copyToClipboard(context, "GETIME Compare", text) }
-            .setNegativeButton("閉じる", null)
-            .create()
-        showTrackedChild(dlg)
-    }
-
-    /**
-     * UI-065 & UI-068: Landscape-safe scrollable detail dialog with explicit Close button,
-     * 200-lap TextView OOM guard, and confirmed vivid-red Delete.
-     */
     private fun showSessionDetail(session: SessionRecord) {
         val settings = app.settingsStore.current
         val accent = settings.activeAccentColor
         val stats = LapAnalyzer.analyze(session.laps)
+        val shownTitle = displayTitle(session)
 
         val outer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -351,16 +246,19 @@ class HistoryDialog(
         }
 
         body.addView(TextView(context).apply {
-            text = session.title
+            text = shownTitle
             textSize = 15.5f
             setTextColor(UiKit.TEXT_PRIMARY)
-            typeface = app.fontManager.uiRegular(600)
+            typeface = app.fontManager.mono(650)
         })
         body.addView(TextView(context).apply {
-            val tagStr = if (session.tag.isNotBlank()) "  ·  #${session.tag}" else ""
-            text = "${session.mode.shortLabel}$tagStr  ·  ${formatDate(session.createdEpochMillis)}"
+            val parts = mutableListOf<String>()
+            if (shownTitle != session.mode.shortCode) parts.add(session.mode.shortCode)
+            if (session.tag.isNotBlank()) parts.add("#${session.tag}")
+            parts.add(formatDate(session.createdEpochMillis))
+            text = parts.joinToString(" · ")
             textSize = 11f
-            setTextColor(UiKit.TEXT_SECONDARY)
+            setTextColor(UiKit.TEXT_MUTED)
             typeface = app.fontManager.mono(450)
             setPadding(0, UiKit.dp(context, 3f), 0, UiKit.dp(context, 8f))
         })
@@ -378,14 +276,13 @@ class HistoryDialog(
             })
         }
 
-        // UI-068: Cap TextView preview to 200 laps to prevent OOM on 10,000-lap sessions
         val previewLaps = if (session.laps.size > MAX_PREVIEW_LAPS) {
             session.laps.take(MAX_PREVIEW_LAPS)
         } else session.laps
         val previewReport = buildString {
             append(
                 LapAnalyzer.formatForClipboard(
-                    title = session.title,
+                    title = shownTitle,
                     totalNanos = session.totalNanos,
                     downtimeNanos = session.downtimeNanos,
                     laps = previewLaps,
@@ -428,7 +325,7 @@ class HistoryDialog(
         })
         actions.addView(UiKit.pillButton(context, app, "コピー", true, accent) {
             val fullReport = LapAnalyzer.formatForClipboard(
-                title = session.title,
+                title = shownTitle,
                 totalNanos = session.totalNanos,
                 downtimeNanos = session.downtimeNanos,
                 laps = session.laps,
@@ -436,13 +333,12 @@ class HistoryDialog(
                 precision = settings.precisionMode,
                 format = CopyFormat.PLAIN
             )
-            UiKit.copyToClipboard(context, session.title, fullReport)
+            UiKit.copyToClipboard(context, shownTitle, fullReport)
         }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = UiKit.dp(context, 6f)
             }
         })
-        // UI-065: Vivid red danger tint + mandatory delete confirmation
         actions.addView(UiKit.pillButton(context, app, "削除", false, UiKit.DANGER_RED, tintUnselected = true) {
             detailDialog.dismiss()
             showDeleteConfirmDialog(session)
@@ -459,11 +355,11 @@ class HistoryDialog(
     }
 
     private fun showDeleteConfirmDialog(session: SessionRecord) {
+        val shownTitle = displayTitle(session)
         val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("記録を削除しますか？")
-            .setMessage("「${session.title}」を削除します。この操作は元に戻せません。")
+            .setMessage("「$shownTitle」を削除します。この操作は元に戻せません。")
             .setPositiveButton("削除する") { _, _ ->
-                selectedCompareIds.remove(session.id)
                 dbExecutor.execute {
                     app.historyDb.deleteSession(session.id)
                     mainHandler.post {
@@ -477,12 +373,13 @@ class HistoryDialog(
     }
 
     private fun showEditMetaDialog(session: SessionRecord) {
+        val shownTitle = displayTitle(session)
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             val p = UiKit.dp(context, 16f)
             setPadding(p, UiKit.dp(context, 10f), p, 0)
         }
-        val titleEt = UiKit.darkEditText(context, app, "セッション名", session.title, maxLength = 80)
+        val titleEt = UiKit.darkEditText(context, app, "セッション名", shownTitle, maxLength = 80)
         val tagEt = UiKit.darkEditText(context, app, "タグ（#は不要）", session.tag, maxLength = 32).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -496,8 +393,7 @@ class HistoryDialog(
             .setTitle("タイトル・タグ編集")
             .setView(box)
             .setPositiveButton("保存") { _, _ ->
-                val newTitle = titleEt.text.toString().trim().ifEmpty { session.title }
-                // UI-071: Strip any leading '#' so tags never render as ##tag
+                val newTitle = titleEt.text.toString().trim().ifEmpty { session.mode.shortCode }
                 val newTag = tagEt.text.toString().trim().trimStart('#').trim()
                 dbExecutor.execute {
                     app.historyDb.updateSessionMeta(session.id, newTitle, newTag)
@@ -527,12 +423,6 @@ class HistoryDialog(
                 } else {
                     refreshTagChipHighlights()
                 }
-                if (q.isBlank() && effectiveTag.isBlank()) {
-                    totalKnownSessionCount = sessions.size
-                }
-                // UI-066: Do NOT erase selectedCompareIds on filter change (allows cross-tag compare!)
-                updateCompareButtonText()
-                // UI-071: Differentiate filtered empty state vs truly empty history
                 emptyTv.text = if (q.isNotBlank() || effectiveTag.isNotBlank()) {
                     "検索条件に一致する記録がありません"
                 } else {
@@ -545,9 +435,6 @@ class HistoryDialog(
         }
     }
 
-    /**
-     * UI-069: Updates tag selection styles in-place without resetting HorizontalScrollView scrollX.
-     */
     private fun updateTagChipsPreservingScroll(tags: List<String>) {
         if (tags == cachedTags && tagChipViews.size == tags.size) {
             refreshTagChipHighlights()
@@ -603,7 +490,6 @@ class HistoryDialog(
 
     private data class SessionHolder(
         val card: LinearLayout,
-        val bgDrawable: GradientDrawable,
         val titleTv: TextView,
         val timeTv: TextView,
         val subTv: TextView
@@ -617,7 +503,6 @@ class HistoryDialog(
             notifyDataSetChanged()
         }
 
-        // UI-072: Stable IDs + zero-alloc GradientDrawable reuse
         override fun hasStableIds(): Boolean = true
         override fun getCount(): Int = items.size
         override fun getItem(position: Int): SessionRecord = items[position]
@@ -626,10 +511,9 @@ class HistoryDialog(
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             val holder: SessionHolder
             if (convertView == null) {
-                val bg = UiKit.roundedBox(context, UiKit.BG_SURFACE, UiKit.BORDER_HAIRLINE, 12f)
                 val card = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = bg
+                    background = UiKit.roundedBox(context, UiKit.BG_SURFACE, UiKit.BORDER_HAIRLINE, 12f)
                     setPadding(UiKit.dp(context, 13f), UiKit.dp(context, 11f), UiKit.dp(context, 13f), UiKit.dp(context, 11f))
                 }
                 val top = LinearLayout(context).apply {
@@ -639,7 +523,7 @@ class HistoryDialog(
                 val titleTv = TextView(context).apply {
                     textSize = 13.5f
                     setTextColor(UiKit.TEXT_PRIMARY)
-                    typeface = app.fontManager.uiRegular(550)
+                    typeface = app.fontManager.mono(650)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     setPadding(0, 0, UiKit.dp(context, 8f), 0)
@@ -663,7 +547,7 @@ class HistoryDialog(
                 top.addView(timeTv)
                 card.addView(top)
                 card.addView(subTv)
-                holder = SessionHolder(card, bg, titleTv, timeTv, subTv)
+                holder = SessionHolder(card, titleTv, timeTv, subTv)
                 card.tag = holder
             } else {
                 holder = convertView.tag as SessionHolder
@@ -672,39 +556,38 @@ class HistoryDialog(
             val s = items[position]
             val settings = app.settingsStore.current
             val accent = settings.activeAccentColor
-            val isPicked = selectedCompareIds.contains(s.id)
+            val shownTitle = displayTitle(s)
 
-            // UI-072: Mutate cached GradientDrawable in-place using user's actual accent tint (no hardcoded orange)
-            val pickedFill = blendOverSurface(UiKit.BG_SURFACE, accent, 0.16f)
-            holder.bgDrawable.setColor(if (isPicked) pickedFill else UiKit.BG_SURFACE)
-            holder.bgDrawable.setStroke(
-                UiKit.dp(context, 1f).coerceAtLeast(1),
-                if (isPicked) accent else UiKit.BORDER_HAIRLINE
-            )
-
-            holder.titleTv.text = s.title
+            holder.titleTv.text = shownTitle
             holder.timeTv.text = TimeFormatter.formatCompact(s.totalNanos, settings.precisionMode)
             holder.timeTv.setTextColor(accent)
-            val tagPart = if (s.tag.isNotBlank()) "#${s.tag} · " else ""
-            val lapPart = if (s.effectiveLapCount > 0) "${s.effectiveLapCount}ラップ · " else ""
-            holder.subTv.text = "${tagPart}${s.mode.shortLabel} · $lapPart${formatDate(s.createdEpochMillis)}"
+
+            // v2.2.0: Date & time ONLY in the faint muted bottom line; avoid duplicating SW/TMR/INT if already the title
+            val parts = mutableListOf<String>()
+            if (shownTitle != s.mode.shortCode) parts.add(s.mode.shortCode)
+            if (s.tag.isNotBlank()) parts.add("#${s.tag}")
+            if (s.effectiveLapCount > 0) parts.add("${s.effectiveLapCount}ラップ")
+            parts.add(formatDate(s.createdEpochMillis))
+            holder.subTv.text = parts.joinToString(" · ")
 
             return holder.card
         }
     }
 
-    private fun blendOverSurface(surface: Int, accent: Int, alpha: Float): Int {
-        val inv = 1f - alpha
-        val r = (Color.red(surface) * inv + Color.red(accent) * alpha).roundToInt().coerceIn(0, 255)
-        val g = (Color.green(surface) * inv + Color.green(accent) * alpha).roundToInt().coerceIn(0, 255)
-        val b = (Color.blue(surface) * inv + Color.blue(accent) * alpha).roundToInt().coerceIn(0, 255)
-        return Color.rgb(r, g, b)
-    }
-
     companion object {
         private const val MAX_PREVIEW_LAPS = 200
-        private const val MAX_PREVIEW_TEXT_CHARS = 32_000
         private val DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", Locale.US)
+        private val LEGACY_AUTO_TITLE_REGEX =
+            Regex("^(ストップウォッチ|タイマー|インターバル)(\\s+\\d{2}/\\d{2}\\s+\\d{2}:\\d{2})?$")
+
+        internal fun displayTitle(session: SessionRecord): String {
+            val t = session.title.trim()
+            return if (t.isEmpty() || LEGACY_AUTO_TITLE_REGEX.matches(t)) {
+                session.mode.shortCode
+            } else {
+                t
+            }
+        }
 
         private val dbExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "getime-history-ui").apply { isDaemon = true }

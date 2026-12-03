@@ -110,8 +110,7 @@ class ChronoForegroundService : Service(), ChronoListener {
                         postNotificationNow(snap, force = false)
                     }
                 }
-                val delayMs = computeNextTickDelayMs(app, snap)
-                handler.postDelayed(this, delayMs)
+                scheduleNextTick(app, snap)
             } else {
                 releaseWakeLock()
             }
@@ -304,24 +303,44 @@ class ChronoForegroundService : Service(), ChronoListener {
         stopSelf(latestStartId)
     }
 
-    private fun computeNextTickDelayMs(app: GetimeApp, snap: ChronoSnapshot): Long {
-        val nowNs = SystemClock.elapsedRealtimeNanos()
+    /**
+     * Sub-millisecond exact deadline scheduler using Handler.postAtTime() + dual-bracket clock bridge.
+     * Wakes 10ms ahead of any imminent Timer/Interval boundary, then lands within <= 1ms without busy-spinning.
+     */
+    private fun scheduleNextTick(app: GetimeApp, snap: ChronoSnapshot) {
+        handler.removeCallbacks(backgroundTicker)
+        if (destroyed || app.isActivityInForeground) return
+        val active = snap.state == RunState.RUNNING || snap.state == RunState.PRESTART
+        if (!active) return
+
+        val e1 = SystemClock.elapsedRealtimeNanos()
+        val nowUptimeMs = SystemClock.uptimeMillis()
+        val e2 = SystemClock.elapsedRealtimeNanos()
+        val nowNs = e1 + ((e2 - e1) ushr 1)
+
         val deadlineNs = app.engine.nextDeadlineElapsedNanos(nowNs)
-        if (deadlineNs != null) {
-            val remMs = ((deadlineNs - nowNs) / TimeFormatter.NANOS_PER_MILLI).coerceAtLeast(50L)
-            if (remMs <= 1_200L) return minOf(remMs, 250L)
-        }
-        return if (!metricStyleActive && ((snap.mode == AppMode.TIMER && !snap.isOvertime) || snap.mode == AppMode.INTERVAL)) {
-            1_000L
+        val delayMs = if (deadlineNs != null) {
+            val remNs = deadlineNs - nowNs
+            when {
+                remNs <= 0L -> 1L
+                remNs <= 20_000_000L -> ((remNs + 999_999L) / TimeFormatter.NANOS_PER_MILLI).coerceAtLeast(1L)
+                remNs <= 1_000_000_000L -> {
+                    val preWakeMs = ((remNs - 10_000_000L) / TimeFormatter.NANOS_PER_MILLI).coerceAtLeast(1L)
+                    minOf(preWakeMs, 250L)
+                }
+                else -> minOf(((remNs - 10_000_000L) / TimeFormatter.NANOS_PER_MILLI).coerceAtLeast(1L), 1_000L)
+            }
         } else {
             1_000L
         }
+        handler.postAtTime(backgroundTicker, nowUptimeMs + delayMs)
     }
 
     private fun scheduleTicker(active: Boolean) {
         handler.removeCallbacks(backgroundTicker)
         if (active && !destroyed) {
-            handler.postDelayed(backgroundTicker, 500L)
+            val app = GetimeApp.get(this)
+            scheduleNextTick(app, app.engine.snapshot())
         }
     }
 

@@ -106,78 +106,58 @@ class SettingsStore(context: Context) {
     }
 
     private fun load(): AppSettings {
-        val customListRaw = safeString("milestone_custom", "")
-        val customList = customListRaw.split(",")
-            .mapNotNull { it.trim().toIntOrNull() }
-            .filter { it > 0 }
-            .distinct()
-            .sorted()
-
-        val rawLayout = safeStringOrNull("button_layout_mode")
-        val layoutMode = if (rawLayout == "MORPH_TWO_BUTTON") {
-            ButtonLayoutMode.DUAL_FIXED
-        } else {
-            enumByName(rawLayout, ButtonLayoutMode.DUAL_FIXED)
-        }
-
         val loaded = AppSettings(
             accentPreset = enumByName(safeStringOrNull("accent_preset"), AccentPreset.BRAUN_ORANGE),
             customAccentColor = safeInt("custom_accent_color", 0xFFFF5500.toInt()),
             backgroundColor = safeInt("background_color", 0xFF000000.toInt()),
             primaryTextColor = safeInt("primary_text_color", 0xFFFFFFFF.toInt()),
-            secondaryTextAlpha = safeFloat("secondary_text_alpha", 0.52f),
+            secondaryTextAlpha = 0.52f,
             fontChoice = enumByName(safeStringOrNull("font_choice"), FontChoice.INTER_VARIABLE),
             fontWeight = safeInt("font_weight", 320),
-            letterSpacingEm = safeFloat("letter_spacing_em", -0.02f),
+            letterSpacingEm = -0.02f,
             timeScale = safeFloat("time_scale", 1.0f),
-            decimalScaleRatio = safeFloat("decimal_scale_ratio", 0.44f),
+            decimalScaleRatio = 0.44f,
             precisionMode = enumByName(safeStringOrNull("precision_mode"), PrecisionMode.MILLISECONDS),
-            hourDisplayMode = enumByName(safeStringOrNull("hour_display_mode"), HourDisplayMode.AUTO),
-            digitRollTransition = safeBoolean("digit_roll_transition", false),
+            hourDisplayMode = HourDisplayMode.AUTO,
+            digitRollTransition = false,
             showChronoRing = safeBoolean("show_chrono_ring", true),
-            showLapMarkersOnRing = safeBoolean("show_lap_markers_on_ring", true),
-            hudMirrorMode = safeBoolean("hud_mirror_mode", false),
+            showLapMarkersOnRing = true,
+            hudMirrorMode = false,
 
             touchTriggerMode = enumByName(safeStringOrNull("touch_trigger_mode"), TouchTriggerMode.ACTION_DOWN_ZERO_LATENCY),
-            buttonLayoutMode = layoutMode,
+            buttonLayoutMode = ButtonLayoutMode.DUAL_FIXED,
             swapButtonsLeftRight = safeBoolean("swap_buttons_lr", false),
-            bottomThumbOffsetDp = safeInt("bottom_thumb_offset_dp", 0),
-            volumeUpAction = enumByName(safeStringOrNull("vol_up_action"), VolumeKeyAction.START_STOP),
-            volumeDownAction = enumByName(safeStringOrNull("vol_down_action"), VolumeKeyAction.LAP),
-            orientationLock = enumByName(safeStringOrNull("orientation_lock"), OrientationLock.AUTO),
+            bottomThumbOffsetDp = 0,
+            volumeUpAction = VolumeKeyAction.START_STOP,
+            volumeDownAction = VolumeKeyAction.LAP,
+            orientationLock = OrientationLock.AUTO,
 
             hapticsEnabled = safeBoolean("haptics_enabled", true),
             hapticProfile = enumByName(safeStringOrNull("haptic_profile"), HapticProfile.MECHANICAL_CHRONO),
             hapticIntensity = safeFloat("haptic_intensity", 0.90f),
-            hapticOnStartStop = safeBoolean("haptic_on_start_stop", true),
-            hapticOnLap = safeBoolean("haptic_on_lap", true),
-            hapticOnReset = safeBoolean("haptic_on_reset", true),
-            hapticOnMilestone = safeBoolean("haptic_on_milestone", true),
-            hapticOnRelease = safeBoolean("haptic_on_release", true),
-            milestone = MilestoneConfig(
-                enabled = safeBoolean("milestone_enabled", false),
-                intervalSeconds = safeInt("milestone_interval_sec", 60),
-                customSecondsList = customList,
-                visualFlash = safeBoolean("milestone_visual_flash", true),
-                hapticPulse = safeBoolean("milestone_haptic_pulse", true)
-            ),
+            hapticOnStartStop = true,
+            hapticOnLap = true,
+            hapticOnReset = true,
+            hapticOnMilestone = false,
+            hapticOnRelease = true,
+            milestone = MilestoneConfig(enabled = false),
 
-            startOffsetSeconds = safeLong("start_offset_sec", 0L),
-            prestartSeconds = safeInt("prestart_sec", 0),
-            autoArchiveOnReset = safeBoolean("auto_archive_on_reset", true),
-            timerDurationSeconds = safeLong("timer_duration_sec", 180L),
-            timerAllowOvertime = safeBoolean("timer_allow_overtime", true),
+            startOffsetSeconds = 0L,
+            prestartSeconds = 0,
+            autoArchiveOnReset = true,
+            timerDurationSeconds = safeLong("timer_duration_sec", 300L),
+            timerAllowOvertime = true,
             intervalConfig = IntervalConfig(
                 workSeconds = safeInt("interval_work_sec", 45),
                 restSeconds = safeInt("interval_rest_sec", 15),
                 totalSets = safeInt("interval_total_sets", 8),
-                autoContinue = safeBoolean("interval_auto_continue", true)
+                autoContinue = true
             ),
 
             liveUpdatesEnabled = safeBoolean("live_updates_enabled", true),
-            keepScreenOnWhileRunning = safeBoolean("keep_screen_on", true),
-            autoDimAfterSeconds = safeInt("auto_dim_after_sec", 0),
-            amoledPixelShift = safeBoolean("amoled_pixel_shift", true),
+            keepScreenOnWhileRunning = true,
+            autoDimAfterSeconds = 0,
+            amoledPixelShift = true,
             showPerfHud = safeBoolean("show_perf_hud", false),
             floatingPillAlpha = safeFloat("floating_pill_alpha", 0.88f),
             floatingPillScale = safeFloat("floating_pill_scale", 1.0f),
@@ -262,9 +242,6 @@ class SettingsStore(context: Context) {
             if (sync) editor.commit() else editor.apply()
         }
     }
-
-    private fun safeString(key: String, fallback: String): String =
-        try { prefs.getString(key, fallback) ?: fallback } catch (_: ClassCastException) { fallback }
 
     private fun safeStringOrNull(key: String): String? =
         try { prefs.getString(key, null) } catch (_: ClassCastException) { null }

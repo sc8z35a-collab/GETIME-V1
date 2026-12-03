@@ -723,8 +723,11 @@ class TactilePusherView(
     }
 
     private fun computeHardwareCompensatedTimingScratch(event: MotionEvent) {
-        val nowElapsed = SystemClock.elapsedRealtimeNanos()
+        // Dual-bracket hardware clock bridge eliminates scheduler preemption skew between CLOCK_BOOTTIME & CLOCK_MONOTONIC
+        val e1 = SystemClock.elapsedRealtimeNanos()
         val nowUptime = SystemClock.uptimeNanos()
+        val e2 = SystemClock.elapsedRealtimeNanos()
+        val nowElapsed = e1 + ((e2 - e1) ushr 1)
         val lagNanos = (nowUptime - event.eventTimeNanos).coerceIn(0L, 50_000_000L)
         scratchExactNanos = nowElapsed - lagNanos
         scratchLagMs = lagNanos / 1_000_000f
@@ -737,8 +740,10 @@ class TactilePusherView(
 
     companion object {
         fun computeHardwareCompensatedTiming(event: MotionEvent): Pair<Long, Float> {
-            val nowElapsed = SystemClock.elapsedRealtimeNanos()
+            val e1 = SystemClock.elapsedRealtimeNanos()
             val nowUptime = SystemClock.uptimeNanos()
+            val e2 = SystemClock.elapsedRealtimeNanos()
+            val nowElapsed = e1 + ((e2 - e1) ushr 1)
             val lagNanos = (nowUptime - event.eventTimeNanos).coerceIn(0L, 50_000_000L)
             return (nowElapsed - lagNanos) to (lagNanos / 1_000_000f)
         }

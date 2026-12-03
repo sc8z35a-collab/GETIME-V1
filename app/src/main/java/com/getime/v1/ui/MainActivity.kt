@@ -2,7 +2,6 @@ package com.getime.v1.ui
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -16,6 +15,7 @@ import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -74,13 +74,13 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
     private lateinit var surfaceView: ChronoSurfaceView
     private lateinit var pusherContainer: FrameLayout
     private lateinit var pusherView: TactilePusherView
+    private lateinit var adjustBtn: TextView
     private lateinit var overlayBtn: TextView
 
     private val modeTabs = mutableMapOf<AppMode, TextView>()
     private var activeDialog: Dialog? = null
     private var openLapDialog: LapAnalysisDialog? = null
     private var openSettingsDialog: SettingsDialog? = null
-    private var modeSwitchConfirmDialog: AlertDialog? = null
 
     private var lastAppliedSettings: AppSettings? = null
     private var lastDialogOpenElapsedMs: Long = 0L
@@ -211,7 +211,7 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (activeDialog?.isShowing == true || modeSwitchConfirmDialog?.isShowing == true) {
+        if (activeDialog?.isShowing == true) {
             return super.dispatchKeyEvent(event)
         }
 
@@ -336,7 +336,8 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
             }
         }
 
-        actionsRow.addView(microAction("調整", "時間とプリセットを調整") { openTimeAdjustSheet() })
+        adjustBtn = microAction("調整", "時間を調整") { openTimeAdjustSheet() }
+        actionsRow.addView(adjustBtn)
         actionsRow.addView(microAction("履歴", "保存済み履歴を開く") { openTrackedDialog(HistoryDialog(this, app)) })
         overlayBtn = microAction("小窓", "フローティング小窓を切替") {
             toggleFloatingOverlayWithPermissionCheck(!app.isFloatingOverlayRunning())
@@ -390,23 +391,7 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
         // UI-018: Ignore re-tap on active mode tab
         if (app.engine.currentMode() == targetMode) return
         val curState = app.engine.currentState()
-        val settings = app.settingsStore.current
-
-        if ((curState == RunState.RUNNING || curState == RunState.PRESTART) && !settings.autoArchiveOnReset) {
-            // Confirm before discarding active un-archived measurement
-            modeSwitchConfirmDialog?.dismiss()
-            modeSwitchConfirmDialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("モードを切替えますか？")
-                .setMessage("現在計測中のデータは自動保存OFFのためリセットされます。")
-                .setPositiveButton("切替える") { _, _ ->
-                    commitModeSwitch(targetMode)
-                }
-                .setNegativeButton("キャンセル", null)
-                .show()
-            return
-        }
-
-        if (curState == RunState.RUNNING && settings.autoArchiveOnReset) {
+        if (curState == RunState.RUNNING) {
             Toast.makeText(this, "計測中の記録を履歴に保存して切替えました", Toast.LENGTH_SHORT).show()
         }
         commitModeSwitch(targetMode)
@@ -449,6 +434,7 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
 
         val longPressRunnable = Runnable {
             if (isFinishing || isDestroyed) return@Runnable
+            if (app.engine.currentMode() == AppMode.STOPWATCH) return@Runnable
             handledSwipeOrLong = true
             app.hapticEngine.playUiTick(app.settingsStore.current)
             openTimeAdjustSheet()
@@ -477,7 +463,9 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
                         firedFullscreenDown = true
                         return@setOnTouchListener true
                     }
-                    v.postDelayed(longPressRunnable, 460L)
+                    if (app.engine.currentMode() != AppMode.STOPWATCH) {
+                        v.postDelayed(longPressRunnable, 460L)
+                    }
                     true
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
@@ -604,6 +592,10 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
                 UiKit.roundedBox(this, 0x14FFFFFF, (0x66 shl 24) or (accent and 0x00FFFFFF), 14f, 1f)
             } else null
         }
+        // v2.2.0: STOPWATCH has no adjustment panel — hide "調整" cleanly in SW mode
+        if (::adjustBtn.isInitialized) {
+            adjustBtn.visibility = if (currentMode == AppMode.STOPWATCH) View.GONE else View.VISIBLE
+        }
     }
 
     private fun syncUiState(snap: ChronoSnapshot) {
@@ -697,11 +689,6 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
 
     private fun dismissTrackedDialogs() {
         try {
-            modeSwitchConfirmDialog?.dismiss()
-        } catch (_: Exception) {
-        }
-        modeSwitchConfirmDialog = null
-        try {
             activeDialog?.dismiss()
         } catch (_: Exception) {
         }
@@ -740,6 +727,7 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
     }
 
     private fun openTimeAdjustSheet() {
+        if (app.engine.currentMode() == AppMode.STOPWATCH) return
         openTrackedDialog(TimeAdjustDialog(this, app) { applySettingsToUi(force = false) })
     }
 

@@ -477,4 +477,144 @@ class ChronoEngineTest {
         assertEquals(1f, sSettle.value, 0f)
         assertFalse(sSettle.step(1f / 120f))
     }
+
+    // --- v2.2.0 Zero-Drift Precision & Minimalization Tests ---
+
+    @Test
+    fun zeroDriftAcrossTenThousandPauseResumesAndIntervalBoundaryAnchoring_v22() {
+        var clock = 100_000_000_000L
+        val engine = ChronoEngine(
+            settingsProvider = { AppSettings() },
+            elapsedNanosClock = { clock },
+            wallClockMillis = { clock / 1_000_000L }
+        )
+
+        var expectedRunNs = 0L
+        var expectedDownNs = 0L
+        engine.start(clock)
+        for (i in 1..10_000) {
+            val runSlice = 123_456_789L + (i * 13L)
+            clock += runSlice
+            expectedRunNs += runSlice
+            engine.pause(clock)
+
+            val pauseSlice = 98_765_432L + (i * 7L)
+            clock += pauseSlice
+            expectedDownNs += pauseSlice
+            engine.resume(clock)
+        }
+        val swSnap = engine.tick(clock)
+        assertEquals("0 ns drift across 10,000 pause/resume cycles", expectedRunNs, swSnap.totalElapsedNanos)
+        assertEquals("0 ns downtime drift across 10,000 pause/resume cycles", expectedDownNs, swSnap.downtimeNanos)
+
+        // Exact boundary anchoring across 100,000 30-min/30-min interval cycles + 480Hz pre-tick touch pause
+        var ivClock = 50_000_000_000L
+        val ivSettings = AppSettings(
+            intervalConfig = IntervalConfig(workSeconds = 1800, restSeconds = 1800, totalSets = 0)
+        )
+        val ivEngine = ChronoEngine(
+            settingsProvider = { ivSettings },
+            elapsedNanosClock = { ivClock }
+        )
+        ivEngine.setMode(AppMode.INTERVAL, ivClock)
+        ivEngine.start(ivClock)
+
+        // Advance 100,000 full 60-minute cycles + 1800s WORK + 4ms tick overshoot into REST
+        val cycleNs = 3_600L * TimeFormatter.NANOS_PER_SECOND
+        val exactRestBoundary = ivClock + 100_000L * cycleNs + 1_800L * TimeFormatter.NANOS_PER_SECOND
+        ivClock = exactRestBoundary + 4_000_000L // tick arrives 4ms after boundary
+        val restSnap = ivEngine.tick(ivClock)
+        assertEquals(100_001, restSnap.intervalCurrentSet)
+        assertEquals(IntervalPhase.REST, restSnap.intervalPhase)
+        assertEquals(1_800L * TimeFormatter.NANOS_PER_SECOND - 4_000_000L, restSnap.displayNanos)
+
+        // 480Hz touch arrived at exactRestBoundary + 2ms (2ms BEFORE the tick at +4ms):
+        // Exact boundary anchoring guarantees phase elapsed freezes at exact 2ms, NOT 4ms!
+        ivEngine.pause(exactRestBoundary + 2_000_000L)
+        val pausedSnap = ivEngine.snapshot(ivClock)
+        assertEquals(RunState.PAUSED, pausedSnap.state)
+        assertEquals(1_800L * TimeFormatter.NANOS_PER_SECOND - 2_000_000L, pausedSnap.displayNanos)
+    }
+
+    @Test
+    fun hardwareAnchoredDeadlinesNearestMsRoundingAndPauseReconciliation_v22() {
+        var clock = 10_000_000_000L
+        var wallMs = 1_700_000_010_000L
+        val settings = AppSettings(
+            timerDurationSeconds = 300L,
+            intervalConfig = IntervalConfig(workSeconds = 10, restSeconds = 5, totalSets = 4)
+        )
+        val engine = ChronoEngine(
+            settingsProvider = { settings },
+            elapsedNanosClock = { clock },
+            wallClockMillis = { wallMs }
+        )
+
+        // Hardware-anchored TIMER deadline exact to the nanosecond
+        engine.setMode(AppMode.TIMER, clock)
+        engine.start(clock)
+        val expectedDeadline = clock + 300L * TimeFormatter.NANOS_PER_SECOND
+        assertEquals(expectedDeadline, engine.nextDeadlineElapsedNanos(clock))
+        clock += 12_345_678_901L
+        assertEquals(expectedDeadline, engine.nextDeadlineElapsedNanos(clock))
+
+        // Nearest-ms rounding (0.0ms bias: 500_000ns rounds up, 499_999ns rounds down)
+        val snapUp = ChronoSnapshot(
+            mode = AppMode.STOPWATCH, state = RunState.RUNNING,
+            displayNanos = 1_500_000L, totalElapsedNanos = 1_500_000L,
+            currentLapNanos = 0L, downtimeNanos = 0L, prestartRemainingNanos = 0L,
+            dialProgressFraction = 0f, laps = emptyList(),
+            intervalPhase = IntervalPhase.WORK, intervalCurrentSet = 1, intervalTotalSets = 0,
+            isOvertime = false, snapshotElapsedNanos = 10_000_000_000L
+        )
+        // baseNs = 10_000_000_000 - 1_500_000 = 9_998_500_000 -> +500_000 = 9_999_000_000 -> 9999ms
+        assertEquals(9_999L, engine.computeZeroElapsedRealtimeMillis(snapUp))
+        assertEquals(1_700_000_009_998L, engine.computeNotificationWhenMillis(snapUp, 1_700_000_010_000L))
+
+        // Dual-bracket snapshot-age compensation: snapshot taken 20ms earlier still yields exact wall base
+        clock = 10_020_000_000L
+        wallMs = 1_700_000_010_020L
+        assertEquals(1_700_000_009_998L, engine.computeNotificationWhenMillis(snapUp))
+
+        // pause() pre-tick reconciliation across interval boundary pauses cleanly inside REST
+        engine.setMode(AppMode.INTERVAL, clock)
+        engine.start(clock)
+        clock += 11L * TimeFormatter.NANOS_PER_SECOND // 1s into REST
+        engine.pause(clock)
+        val ivPaused = engine.snapshot(clock)
+        assertEquals(RunState.PAUSED, ivPaused.state)
+        assertEquals(IntervalPhase.REST, ivPaused.intervalPhase)
+        assertEquals(4L * TimeFormatter.NANOS_PER_SECOND, ivPaused.displayNanos)
+    }
+
+    @Test
+    fun v22DefaultsInterval1800sBoundsAndShortCodeTitles() {
+        val defaults = AppSettings()
+        assertEquals(300L, defaults.timerDurationSeconds)
+        assertTrue(defaults.timerAllowOvertime)
+        assertEquals(0, defaults.prestartSeconds)
+
+        assertEquals(1_800, IntervalConfig.MAX_INTERVAL_PHASE_SECONDS)
+        val full30m = IntervalConfig(workSeconds = 1800, restSeconds = 1800, totalSets = 0).sanitized()
+        assertEquals(1800, full30m.workSeconds)
+        assertEquals(1800, full30m.restSeconds)
+        val clamped = IntervalConfig(workSeconds = 2500, restSeconds = 2500, totalSets = 0).sanitized()
+        assertEquals(1800, clamped.workSeconds)
+        assertEquals(1800, clamped.restSeconds)
+
+        assertEquals("SW", AppMode.STOPWATCH.shortCode)
+        assertEquals("TMR", AppMode.TIMER.shortCode)
+        assertEquals("INT", AppMode.INTERVAL.shortCode)
+
+        // Legacy Japanese auto-titles normalize cleanly to SW/TMR/INT; custom titles are preserved
+        val legacySw = SessionRecord(1L, "ストップウォッチ 12/03 02:55", "", AppMode.STOPWATCH, 5_000L, 0L, 0L)
+        val legacyTmr = SessionRecord(2L, "タイマー 12/03 02:55", "", AppMode.TIMER, 5_000L, 0L, 0L)
+        val legacyInt = SessionRecord(3L, "インターバル", "", AppMode.INTERVAL, 5_000L, 0L, 0L)
+        val custom = SessionRecord(4L, "朝ラン 5km", "run", AppMode.STOPWATCH, 5_000L, 0L, 0L)
+        assertEquals("SW", com.getime.v1.ui.sheet.HistoryDialog.displayTitle(legacySw))
+        assertEquals("TMR", com.getime.v1.ui.sheet.HistoryDialog.displayTitle(legacyTmr))
+        assertEquals("INT", com.getime.v1.ui.sheet.HistoryDialog.displayTitle(legacyInt))
+        assertEquals("朝ラン 5km", com.getime.v1.ui.sheet.HistoryDialog.displayTitle(custom))
+    }
 }
+

@@ -9,7 +9,6 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.*
@@ -25,18 +24,11 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Simplified 3-tab Braun Precision Studio.
- * Fixes UI-031..UI-043, OS-25, OS-61, OS-66:
- * - Opaque Theme.Getime.Sheet + dynamic WindowInsets padding (status/nav/cutout/IME)
- * - Circular 60-tick Swiss ring preview (forceCircularMode=true) with landscape side-by-side split
- * - Preserves scrollY on accordion & color changes; resets scroll only on tab switch
- * - Confirmation dialog before resetting all settings + engine/service sync
- * - Custom color picker preserves hexInput cursor, re-tints header/tabs cleanly, flushes prefs on dismiss
- * - System tab dynamically refreshes notification/Live Updates/overlay status via refreshSystemStatus()
- *   and offers direct permission grant button when POST_NOTIFICATIONS is missing
- * - Only invokes onSettingsApplied() on actual mutations (not on open/tab/accordion)
- * - Dims disabled haptic sub-controls & guides test button when haptics OFF or 0%; clarifies Auto-dim dependency
- * - Pins Locale.US on String.format() & explains large-screen orientation lock override (Android 16/17)
+ * Ultra-minimal 3-tab Braun Precision Studio (v2.2.0).
+ * Zero accordions, zero redundant toggles — smart defaults locked under the hood:
+ * - 見た目 (6): アクセントカラー(+カスタム), フォント, 文字の太さ, 表示桁数, 数字サイズ倍率, 時計グラフィック
+ * - 操作・触覚 (5): X軸リニアモーター触覚, 触覚キャラクター, 触覚の強さ(リリース時プレビュー), 480Hz発火タイミング, ボタン左右反転
+ * - システム (5): Live Updates, フローティング小窓, パフォーマンス実測 HUD, 昇格設定, HyperOS省電力除外
  */
 class SettingsDialog(
     context: Context,
@@ -55,9 +47,6 @@ class SettingsDialog(
     }
 
     private var currentTab: Tab = Tab.VISUAL
-    private var showAdvancedVisual = false
-    private var showAdvancedControl = false
-    private var showAdvancedSystem = false
     private var isLandscapeLayout = false
 
     private lateinit var rootLayout: LinearLayout
@@ -128,9 +117,6 @@ class SettingsDialog(
         activeConfirmDialog = null
     }
 
-    /**
-     * Called from MainActivity on permission return or overlay status change (UI-038).
-     */
     fun refreshSystemStatus() {
         if (currentTab == Tab.SYSTEM && ::scrollContent.isInitialized) {
             rebuildTabContent(preserveScroll = true)
@@ -150,7 +136,6 @@ class SettingsDialog(
         }
         UiKit.applySheetWindowInsets(rootLayout, baseLeftDp = 16f, baseTopDp = 10f, baseRightDp = 16f, baseBottomDp = 14f)
 
-        // Top Header
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -177,12 +162,10 @@ class SettingsDialog(
         header.addView(doneBtn)
         rootLayout.addView(header)
 
-        // Responsive body (Portrait: vertical stacked, Landscape: horizontal split, UI-034/UI-043)
         bodyContainer = LinearLayout(context).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
-        // Sticky live circular 60-tick preview (UI-032)
         previewBox = FrameLayout(context).apply {
             background = UiKit.roundedBox(context, Color.BLACK, UiKit.BORDER_HAIRLINE, 16f)
         }
@@ -199,7 +182,6 @@ class SettingsDialog(
             orientation = LinearLayout.VERTICAL
         }
 
-        // Clean 3-tab segmented bar
         val tabBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             background = UiKit.roundedBox(context, UiKit.BG_SURFACE, UiKit.BORDER_HAIRLINE, 14f)
@@ -276,9 +258,6 @@ class SettingsDialog(
         }
     }
 
-    /**
-     * UI-035: Confirmation before wiping all 42 settings + full engine/service sync.
-     */
     private fun showResetConfirmDialog() {
         dismissChildDialog()
         activeConfirmDialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -298,9 +277,6 @@ class SettingsDialog(
             .show()
     }
 
-    /**
-     * UI-039: Refreshes preview, header, and tab accent visuals WITHOUT redundantly firing onSettingsApplied().
-     */
     private fun refreshPreviewVisuals() {
         val s = app.settingsStore.current
         val accent = s.activeAccentColor
@@ -327,9 +303,6 @@ class SettingsDialog(
         onSettingsApplied()
     }
 
-    /**
-     * UI-033: Preserves scroll position on same-tab accordion/preset updates, resets to top on tab switches.
-     */
     private fun rebuildTabContent(preserveScroll: Boolean) {
         val savedScrollY = if (preserveScroll) scrollView.scrollY else 0
         val s = app.settingsStore.current
@@ -344,23 +317,6 @@ class SettingsDialog(
 
         scrollView.post {
             scrollView.scrollTo(0, if (preserveScroll) savedScrollY else 0)
-        }
-    }
-
-    private fun accordionButton(label: String, expanded: Boolean, accent: Int, onClick: () -> Unit): TextView {
-        return TextView(context).apply {
-            text = if (expanded) "▾  $label" else "▸  $label"
-            textSize = 11.5f
-            letterSpacing = 0.06f
-            minHeight = UiKit.dp(context, 44f)
-            gravity = Gravity.CENTER_VERTICAL
-            setTextColor(accent)
-            typeface = app.fontManager.mono(600)
-            setPadding(UiKit.dp(context, 4f), UiKit.dp(context, 10f), UiKit.dp(context, 4f), UiKit.dp(context, 10f))
-            setOnClickListener {
-                onClick()
-                app.hapticEngine.playUiTick(app.settingsStore.current)
-            }
         }
     }
 
@@ -408,70 +364,17 @@ class SettingsDialog(
             }
         )
         scrollContent.addView(
+            UiKit.sliderRow(context, app, "数字サイズ倍率", { "${it}%" }, 65, 145, (s.timeScale * 100f).roundToInt(), accent) { pct ->
+                app.settingsStore.update { it.copy(timeScale = pct / 100f) }
+                applyVisualMutation()
+            }
+        )
+        scrollContent.addView(
             UiKit.toggleRow(context, app, "時計グラフィック (60秒リング)", null, s.showChronoRing, accent) { on ->
                 app.settingsStore.update { it.copy(showChronoRing = on) }
                 applyVisualMutation()
             }
         )
-
-        scrollContent.addView(accordionButton("詳細デザイン設定", showAdvancedVisual, accent) {
-            showAdvancedVisual = !showAdvancedVisual
-            rebuildTabContent(preserveScroll = true)
-        })
-        if (showAdvancedVisual) {
-            scrollContent.addView(
-                UiKit.sliderRow(context, app, "数字サイズ倍率", { "${it}%" }, 65, 145, (s.timeScale * 100f).roundToInt(), accent) { pct ->
-                    app.settingsStore.update { it.copy(timeScale = pct / 100f) }
-                    applyVisualMutation()
-                }
-            )
-            scrollContent.addView(
-                UiKit.sliderRow(context, app, "小数点サイズ比", { "${it}%" }, 28, 88, (s.decimalScaleRatio * 100f).roundToInt(), accent) { pct ->
-                    app.settingsStore.update { it.copy(decimalScaleRatio = pct / 100f) }
-                    applyVisualMutation()
-                }
-            )
-            scrollContent.addView(
-                UiKit.sliderRow(context, app, "小数点の輝度", { "${it}%" }, 20, 100, (s.secondaryTextAlpha * 100f).roundToInt(), accent) { pct ->
-                    app.settingsStore.update { it.copy(secondaryTextAlpha = pct / 100f) }
-                    applyVisualMutation()
-                }
-            )
-            scrollContent.addView(
-                UiKit.sliderRow(context, app, "字間", { String.format(Locale.US, "%+.2f", it / 100f) }, -6, 12, (s.letterSpacingEm * 100f).roundToInt(), accent) { v ->
-                    app.settingsStore.update { it.copy(letterSpacingEm = v / 100f) }
-                    applyVisualMutation()
-                }
-            )
-            scrollContent.addView(
-                UiKit.optionChipsRow(
-                    context, app, "時間・日数表記",
-                    HourDisplayMode.entries.map { it to it.jpLabel },
-                    s.hourDisplayMode, accent
-                ) { hm ->
-                    app.settingsStore.update { it.copy(hourDisplayMode = hm) }
-                    applyVisualMutation()
-                }
-            )
-            scrollContent.addView(
-                UiKit.toggleRow(context, app, "リング上にラップ打刻点を表示", null, s.showLapMarkersOnRing, accent) { on ->
-                    app.settingsStore.update { it.copy(showLapMarkersOnRing = on) }
-                    applyVisualMutation()
-                }
-            )
-            scrollContent.addView(
-                UiKit.toggleRow(context, app, "秒以上の縦ロール遷移", null, s.digitRollTransition, accent) { on ->
-                    app.settingsStore.update { it.copy(digitRollTransition = on) }
-                    applyVisualMutation()
-                }
-            )
-            scrollContent.addView(
-                UiKit.toggleRow(context, app, "HUD ミラー反転", "鏡・フロントガラス反射用", s.hudMirrorMode, accent) { on ->
-                    app.settingsStore.update { it.copy(hudMirrorMode = on) }
-                    applyVisualMutation()
-                }
-            )
-        }
     }
 
     private fun buildControlTab(s: AppSettings, accent: Int) {
@@ -488,20 +391,23 @@ class SettingsDialog(
                 context, app, "触覚キャラクター",
                 HapticProfile.entries.map { it to it.jpLabel },
                 s.hapticProfile, accent,
-                playHaptic = false // UI-023: profile preview plays its own signature vibration
+                playHaptic = false
             ) { prof ->
                 val updated = app.settingsStore.update { it.copy(hapticProfile = prof) }
                 app.hapticEngine.playStartStop(updated, isStarting = true)
             }.apply { alpha = hapticSubAlpha }
         )
         scrollContent.addView(
-            UiKit.sliderRow(context, app, "触覚の強さ", { "${it}%" }, 0, 100, (s.hapticIntensity * 100f).roundToInt(), accent) { pct ->
+            UiKit.sliderRow(
+                context, app, "触覚の強さ", { "${it}%" }, 0, 100, (s.hapticIntensity * 100f).roundToInt(), accent,
+                onCommit = { pct ->
+                    val updated = app.settingsStore.update { it.copy(hapticIntensity = pct / 100f) }
+                    if (updated.hapticsEnabled && updated.hapticIntensity >= 0.005f) {
+                        app.hapticEngine.playStartStop(updated, isStarting = true)
+                    }
+                }
+            ) { pct ->
                 app.settingsStore.update { it.copy(hapticIntensity = pct / 100f) }
-            }.apply { alpha = hapticSubAlpha }
-        )
-        scrollContent.addView(
-            UiKit.toggleRow(context, app, "2段階リリース触覚 (バネ戻り)", "指を離した瞬間にも微細クリックを返す", s.hapticOnRelease, accent) { on ->
-                app.settingsStore.update { it.copy(hapticOnRelease = on) }
             }.apply { alpha = hapticSubAlpha }
         )
         scrollContent.addView(
@@ -515,84 +421,17 @@ class SettingsDialog(
             }
         )
         scrollContent.addView(
-            UiKit.pillButton(context, app, "触覚をテストする", false, accent, playHaptic = false) {
-                val cur = app.settingsStore.current
-                // UI-040: Inform user clearly if haptics are muted/disabled
-                if (!cur.hapticsEnabled) {
-                    Toast.makeText(context, "触覚がOFFになっています（上のスイッチをONにしてください）", Toast.LENGTH_SHORT).show()
-                } else if (cur.hapticIntensity < 0.005f) {
-                    Toast.makeText(context, "触覚の強さが 0% です", Toast.LENGTH_SHORT).show()
-                } else {
-                    app.hapticEngine.playStartStop(cur, isStarting = true)
-                }
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = UiKit.dp(context, 6f)
-                }
+            UiKit.toggleRow(context, app, "ボタン左右反転 (左利き)", null, s.swapButtonsLeftRight, accent) { on ->
+                app.settingsStore.update { it.copy(swapButtonsLeftRight = on) }
+                onSettingsApplied()
             }
         )
-
-        scrollContent.addView(accordionButton("詳細操作・ボタン・物理キー", showAdvancedControl, accent) {
-            showAdvancedControl = !showAdvancedControl
-            rebuildTabContent(preserveScroll = true)
-        })
-        if (showAdvancedControl) {
-            scrollContent.addView(
-                UiKit.optionChipsRow(
-                    context, app, "ボタンレイアウト",
-                    ButtonLayoutMode.entries.map { it to it.jpLabel },
-                    s.buttonLayoutMode, accent
-                ) { layout ->
-                    app.settingsStore.update { it.copy(buttonLayoutMode = layout) }
-                    onSettingsApplied()
-                }
-            )
-            scrollContent.addView(
-                UiKit.toggleRow(context, app, "ボタン左右反転 (左利き)", null, s.swapButtonsLeftRight, accent) { on ->
-                    app.settingsStore.update { it.copy(swapButtonsLeftRight = on) }
-                    onSettingsApplied()
-                }
-            )
-            scrollContent.addView(
-                UiKit.sliderRow(context, app, "親指ゾーン高さオフセット", { "${it}dp" }, -24, 68, s.bottomThumbOffsetDp, accent) { dpVal ->
-                    app.settingsStore.update { it.copy(bottomThumbOffsetDp = dpVal) }
-                    onSettingsApplied()
-                }
-            )
-            scrollContent.addView(
-                UiKit.optionChipsRow(
-                    context, app, "音量＋ ボタン",
-                    VolumeKeyAction.entries.map { it to it.jpLabel },
-                    s.volumeUpAction, accent
-                ) { act -> app.settingsStore.update { it.copy(volumeUpAction = act) } }
-            )
-            scrollContent.addView(
-                UiKit.optionChipsRow(
-                    context, app, "音量− ボタン",
-                    VolumeKeyAction.entries.map { it to it.jpLabel },
-                    s.volumeDownAction, accent
-                ) { act -> app.settingsStore.update { it.copy(volumeDownAction = act) } }
-            )
-            val isLargeScreen = context.resources.configuration.smallestScreenWidthDp >= 600
-            scrollContent.addView(
-                UiKit.optionChipsRow(
-                    context, app, "画面向きロック",
-                    OrientationLock.entries.map { it to it.jpLabel },
-                    s.orientationLock, accent,
-                    subtitle = if (isLargeScreen) "※大画面/マルチウィンドウ時は Android 16/17 仕様によりOS設定が優先されます" else null
-                ) { lock ->
-                    app.settingsStore.update { it.copy(orientationLock = lock) }
-                    onSettingsApplied()
-                }
-            )
-        }
     }
 
     private fun buildSystemTab(s: AppSettings, accent: Int) {
         val notifGranted = ChronoForegroundService.hasNotificationPermission(context)
         val livePromoted = ChronoForegroundService.canPostLiveUpdates(context)
 
-        // OS-25: Explicit permission grant CTA when POST_NOTIFICATIONS is not yet granted
         if (!notifGranted) {
             scrollContent.addView(
                 UiKit.pillButton(context, app, "通知権限を許可して Live Updates を有効化", true, accent) {
@@ -621,7 +460,6 @@ class SettingsDialog(
                     if (!ChronoForegroundService.hasNotificationPermission(context)) {
                         onRequestNotificationPermission()
                     } else {
-                        // UI-037: Immediately restart FGS if active/paused when toggling Live Updates back ON
                         app.reconcileLiveUpdateService(allowFgsStart = true)
                     }
                 } else {
@@ -630,7 +468,6 @@ class SettingsDialog(
             }
         )
 
-        // UI-021 & UI-038: Controlled overlay switch reflects actual launch outcome (doesn't fake ON if permission needed)
         scrollContent.addView(
             UiKit.toggleRowControlled(
                 context, app,
@@ -643,13 +480,6 @@ class SettingsDialog(
         )
 
         scrollContent.addView(
-            UiKit.toggleRow(context, app, "計測中は画面を常時点灯", null, s.keepScreenOnWhileRunning, accent) { on ->
-                app.settingsStore.update { it.copy(keepScreenOnWhileRunning = on) }
-                onSettingsApplied()
-                rebuildTabContent(preserveScroll = true)
-            }
-        )
-        scrollContent.addView(
             UiKit.toggleRow(
                 context, app,
                 "パフォーマンス実測 HUD",
@@ -661,56 +491,28 @@ class SettingsDialog(
             }
         )
 
-        scrollContent.addView(accordionButton("詳細OS連携・AMOLED保護", showAdvancedSystem, accent) {
-            showAdvancedSystem = !showAdvancedSystem
-            rebuildTabContent(preserveScroll = true)
-        })
-        if (showAdvancedSystem) {
-            scrollContent.addView(
-                UiKit.toggleRow(context, app, "リセット・モード切替時に自動履歴保存", null, s.autoArchiveOnReset, accent) { on ->
-                    app.settingsStore.update { it.copy(autoArchiveOnReset = on) }
+        scrollContent.addView(
+            UiKit.pillButton(context, app, "Live Updates 昇格設定を開く", false, accent) {
+                onOpenLiveUpdatesSettings()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = UiKit.dp(context, 4f)
+                    bottomMargin = UiKit.dp(context, 7f)
                 }
-            )
-            // UI-041: Clearly indicate Auto-Dim requires Keep Screen On
-            scrollContent.addView(
-                UiKit.optionChipsRow(
-                    context, app, "無操作時の自動輝度ディム",
-                    listOf(0 to "OFF", 60 to "1分", 180 to "3分", 300 to "5分"),
-                    s.autoDimAfterSeconds, accent,
-                    subtitle = if (s.keepScreenOnWhileRunning) "常時点灯中の無操作で自動減光" else "※「計測中は画面を常時点灯」ON時に動作します"
-                ) { sec ->
-                    app.settingsStore.update { it.copy(autoDimAfterSeconds = sec) }
-                    onSettingsApplied()
-                }.apply { alpha = if (s.keepScreenOnWhileRunning) 1f else 0.55f }
-            )
-            scrollContent.addView(
-                UiKit.toggleRow(context, app, "AMOLED 焼付き防止ピクセルシフト", null, s.amoledPixelShift, accent) { on ->
-                    app.settingsStore.update { it.copy(amoledPixelShift = on) }
-                    onSettingsApplied()
+            }
+        )
+        scrollContent.addView(
+            UiKit.pillButton(context, app, "HyperOS 省電力制限の除外設定を開く", false, accent) {
+                onOpenBatteryOptimization()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = UiKit.dp(context, 10f)
                 }
-            )
-            scrollContent.addView(
-                UiKit.pillButton(context, app, "Live Updates 昇格設定を開く", false, accent) {
-                    onOpenLiveUpdatesSettings()
-                }.apply {
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = UiKit.dp(context, 7f)
-                    }
-                }
-            )
-            scrollContent.addView(
-                UiKit.pillButton(context, app, "HyperOS 省電力制限の除外設定を開く", false, accent) {
-                    onOpenBatteryOptimization()
-                }.apply {
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = UiKit.dp(context, 10f)
-                    }
-                }
-            )
-        }
+            }
+        )
 
         scrollContent.addView(TextView(context).apply {
-            text = "GETIME V1 (v2.1.0) · Android 17.2 API · 120Hz HW Surface · 0-Net"
+            text = "GETIME V1 (v2.2.0) · Android 17.2 API · 0%-Drift · 0-Net"
             textSize = 9.5f
             gravity = Gravity.CENTER
             setTextColor(UiKit.TEXT_MUTED)
