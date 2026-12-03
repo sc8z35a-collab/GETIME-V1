@@ -30,11 +30,13 @@ class HapticEngine(context: Context) {
 
     private val appContext: Context = context.applicationContext
 
-    private val hapticThread = HandlerThread("getime-haptic", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply {
-        isDaemon = true
-        start()
+    private val hapticThread by lazy {
+        HandlerThread("getime-haptic", Process.THREAD_PRIORITY_DISPLAY).apply {
+            isDaemon = true
+            start()
+        }
     }
-    private val hapticHandler = Handler(hapticThread.looper)
+    private val hapticHandler by lazy { Handler(hapticThread.looper) }
 
     private val touchAttrs = VibrationAttributes.Builder()
         .setUsage(VibrationAttributes.USAGE_TOUCH)

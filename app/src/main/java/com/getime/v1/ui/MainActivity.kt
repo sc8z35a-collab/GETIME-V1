@@ -133,13 +133,27 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
 
         buildLayout()
         configureEdgeToEdgeWindow()
+
+        displayGuard.onDimStateChanged = { dimmed ->
+            if (!isFinishing && !isDestroyed) {
+                topBar.alpha = if (dimmed) 0.32f else 1f
+                pusherView.alpha = if (dimmed) 0.52f else 1f
+                surfaceView.setAmbientDim(dimmed)
+            }
+        }
+        perfManager.onPowerModeChanged = { save ->
+            displayGuard.setBatterySaverActive(save)
+            surfaceView.requestRenderFrame()
+        }
+
         applySettingsToUi(force = true)
     }
 
     override fun onStart() {
         super.onStart()
-        // UI-001: Keep live 120Hz rendering & engine updates active across split-screen / system dialogs
+        // UI-001: Keep live rendering & engine updates active across split-screen / system dialogs
         perfManager.attach()
+        displayGuard.setBatterySaverActive(perfManager.isPowerSaveMode)
         app.engine.addListener(this)
         app.addOverlayStateListener(overlayStateListener)
         surfaceView.resumeRendering()

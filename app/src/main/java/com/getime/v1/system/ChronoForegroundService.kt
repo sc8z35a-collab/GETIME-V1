@@ -59,12 +59,33 @@ class ChronoForegroundService : Service(), ChronoListener {
     private var lastNotifiedPct: Int = -1
     private var lastNotifiedOvertime: Boolean = false
     private var lastNotifyElapsedMs: Long = 0L
+    @Volatile
+    private var isScreenInteractive: Boolean = true
 
     private val systemEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (destroyed) return
             val app = GetimeApp.get(this@ChronoForegroundService)
             when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenInteractive = false
+                    // Screen off: cancel periodic UI progress updates; exact RTC alarm handles all deadlines in Deep Doze
+                    if (ChronoAlarmScheduler.canScheduleExactAlarms(this@ChronoForegroundService)) {
+                        handler.removeCallbacks(backgroundTicker)
+                        releaseWakeLock()
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenInteractive = true
+                    val snap = app.engine.tick()
+                    if (!app.isActivityInForeground && (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART)) {
+                        if (!metricStyleActive) {
+                            postNotificationNow(snap, force = true)
+                        }
+                        updateDeadlineWakeLock(app, snap)
+                        scheduleNextTick(app, snap)
+                    }
+                }
                 Intent.ACTION_TIME_CHANGED -> {
                     val snap = app.engine.snapshot()
                     if (snap.state != RunState.IDLE) {
@@ -82,7 +103,7 @@ class ChronoForegroundService : Service(), ChronoListener {
         override fun run() {
             if (destroyed) return
             val app = GetimeApp.get(this@ChronoForegroundService)
-            // OS-10: Skip redundant background ticking while MainActivity's 120Hz loop is foregrounded
+            // OS-10: Skip redundant background ticking while MainActivity's render loop is foregrounded
             if (app.isActivityInForeground) {
                 releaseWakeLock()
                 return
@@ -91,9 +112,9 @@ class ChronoForegroundService : Service(), ChronoListener {
             val snap = app.engine.tick()
             if (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART) {
                 updateDeadlineWakeLock(app, snap)
-                // OS-20: Skip periodic nm.notify() when Android 17 MetricStyle already ticks natively
-                // or during Stopwatch / Timer Overtime; enforce strict >= 1000ms rate limit
-                val needsProgressUpdate = !metricStyleActive &&
+                // Only update Android 16 ProgressStyle bar when screen is ON and MetricStyle is NOT active
+                val needsProgressUpdate = isScreenInteractive &&
+                    !metricStyleActive &&
                     snap.state != RunState.PRESTART &&
                     ((snap.mode == AppMode.TIMER && !snap.isOvertime) || snap.mode == AppMode.INTERVAL)
 
@@ -101,7 +122,7 @@ class ChronoForegroundService : Service(), ChronoListener {
                     val nowMs = SystemClock.elapsedRealtime()
                     val curSec = Math.floorDiv(snap.displayNanos, TimeFormatter.NANOS_PER_SECOND)
                     val curPct = (snap.dialProgressFraction * 100f).toInt().coerceIn(0, 100)
-                    if (nowMs - lastNotifyElapsedMs >= MIN_NOTIFY_INTERVAL_MS &&
+                    if (nowMs - lastNotifyElapsedMs >= PROGRESS_NOTIFY_INTERVAL_MS &&
                         (curSec != lastNotifiedSecond || kotlin.math.abs(curPct - lastNotifiedPct) >= 2 || snap.isOvertime != lastNotifiedOvertime)
                     ) {
                         lastNotifiedSecond = curSec
@@ -121,7 +142,14 @@ class ChronoForegroundService : Service(), ChronoListener {
         super.onCreate()
         destroyed = false
         activeInstance = this
+        isScreenInteractive = try {
+            getSystemService(PowerManager::class.java)?.isInteractive != false
+        } catch (_: Exception) {
+            true
+        }
         val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_TIME_CHANGED)
             addAction(Intent.ACTION_SHUTDOWN)
         }
@@ -283,7 +311,7 @@ class ChronoForegroundService : Service(), ChronoListener {
                 releaseWakeLock()
             } else if (active) {
                 updateDeadlineWakeLock(app, snap)
-                scheduleTicker(true)
+                scheduleNextTick(app, snap)
             }
         }
     }
@@ -304,8 +332,11 @@ class ChronoForegroundService : Service(), ChronoListener {
     }
 
     /**
-     * Sub-millisecond exact deadline scheduler using Handler.postAtTime() + dual-bracket clock bridge.
-     * Wakes 10ms ahead of any imminent Timer/Interval boundary, then lands within <= 1ms without busy-spinning.
+     * Ultra-low-power event-driven background scheduler (v2.3.0):
+     * - ZERO wakeups in STOPWATCH mode & TIMER overtime (OS Chronometer / MetricStyle ticks natively!)
+     * - ZERO periodic wakeups when screen is OFF and USE_EXACT_ALARM is active (Deep Doze + hardware RTC wakeup)
+     * - Single-shot exact Handler.postAtTime() directly at deadline - 10ms when screen is ON (no 1Hz polling!)
+     * - Android 16 ProgressStyle bar throttled to 3s while screen is ON
      */
     private fun scheduleNextTick(app: GetimeApp, snap: ChronoSnapshot) {
         handler.removeCallbacks(backgroundTicker)
@@ -313,25 +344,41 @@ class ChronoForegroundService : Service(), ChronoListener {
         val active = snap.state == RunState.RUNNING || snap.state == RunState.PRESTART
         if (!active) return
 
+        val exactAlarmsReady = ChronoAlarmScheduler.canScheduleExactAlarms(this)
+        if (!isScreenInteractive && exactAlarmsReady) {
+            // Screen OFF + USE_EXACT_ALARM active -> let SoC sleep 100% in Deep Doze
+            return
+        }
+
         val e1 = SystemClock.elapsedRealtimeNanos()
         val nowUptimeMs = SystemClock.uptimeMillis()
         val e2 = SystemClock.elapsedRealtimeNanos()
         val nowNs = e1 + ((e2 - e1) ushr 1)
 
         val deadlineNs = app.engine.nextDeadlineElapsedNanos(nowNs)
+        val needsProgressUpdate = isScreenInteractive &&
+            !metricStyleActive &&
+            snap.state != RunState.PRESTART &&
+            ((snap.mode == AppMode.TIMER && !snap.isOvertime) || snap.mode == AppMode.INTERVAL)
+
+        // STOPWATCH & TIMER Overtime have no deadline and need no periodic notification refresh -> 0 wakeups!
+        if (deadlineNs == null && !needsProgressUpdate) return
+
         val delayMs = if (deadlineNs != null) {
             val remNs = deadlineNs - nowNs
-            when {
+            val deadlineDelayMs = when {
                 remNs <= 0L -> 1L
                 remNs <= 20_000_000L -> ((remNs + 999_999L) / TimeFormatter.NANOS_PER_MILLI).coerceAtLeast(1L)
-                remNs <= 1_000_000_000L -> {
-                    val preWakeMs = ((remNs - 10_000_000L) / TimeFormatter.NANOS_PER_MILLI).coerceAtLeast(1L)
-                    minOf(preWakeMs, 250L)
-                }
-                else -> minOf(((remNs - 10_000_000L) / TimeFormatter.NANOS_PER_MILLI).coerceAtLeast(1L), 1_000L)
+                else -> ((remNs - 10_000_000L) / TimeFormatter.NANOS_PER_MILLI).coerceAtLeast(1L)
+            }
+            if (needsProgressUpdate) {
+                minOf(deadlineDelayMs, PROGRESS_NOTIFY_INTERVAL_MS)
+            } else {
+                // Single-shot sleep directly until exact deadline (zero 1s polling!)
+                deadlineDelayMs
             }
         } else {
-            1_000L
+            PROGRESS_NOTIFY_INTERVAL_MS
         }
         handler.postAtTime(backgroundTicker, nowUptimeMs + delayMs)
     }
@@ -345,12 +392,13 @@ class ChronoForegroundService : Service(), ChronoListener {
     }
 
     /**
-     * OS-24 & OS-10: Never hold a 12-hour WakeLock for plain Stopwatch or while Activity is foregrounded.
-     * Acquire only a short (<= 65s) WakeLock when an imminent timer/interval/prestart/milestone deadline
-     * is <= 60s away; longer intervals rely on ChronoAlarmScheduler (AlarmManager) for Doze wakeup.
+     * Zero-WakeLock Deep Doze policy (v2.3.0):
+     * When USE_EXACT_ALARM is available (granted automatically on Android 16/17), NEVER hold PARTIAL_WAKE_LOCK;
+     * hardware RTC ELAPSED_REALTIME_WAKEUP wakes the device at the exact millisecond out of Deep Sleep.
+     * Only fall back to a brief <= 12s WakeLock if exact alarms are unavailable.
      */
     private fun updateDeadlineWakeLock(app: GetimeApp, snap: ChronoSnapshot) {
-        if (destroyed || app.isActivityInForeground) {
+        if (destroyed || app.isActivityInForeground || ChronoAlarmScheduler.canScheduleExactAlarms(this)) {
             releaseWakeLock()
             return
         }
@@ -366,8 +414,8 @@ class ChronoForegroundService : Service(), ChronoListener {
             return
         }
         val remMs = (deadlineNs - nowNs) / TimeFormatter.NANOS_PER_MILLI
-        if (remMs in 0L..60_000L) {
-            acquireShortWakeLock((remMs + 5_000L).coerceIn(5_000L, 65_000L))
+        if (remMs in 0L..10_000L) {
+            acquireShortWakeLock((remMs + 2_000L).coerceIn(2_000L, 12_000L))
         } else {
             releaseWakeLock()
         }
@@ -416,6 +464,7 @@ class ChronoForegroundService : Service(), ChronoListener {
     companion object {
         const val NOTIFICATION_ID = 1001
         private const val MIN_NOTIFY_INTERVAL_MS = 1_000L
+        private const val PROGRESS_NOTIFY_INTERVAL_MS = 3_000L
 
         @Volatile
         private var serviceState: ServiceState = ServiceState.STOPPED

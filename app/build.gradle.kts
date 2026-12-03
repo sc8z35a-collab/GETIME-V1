@@ -15,8 +15,8 @@ android {
         applicationId = "com.getime.v1"
         minSdk = 36
         targetSdk = 37
-        versionCode = 4
-        versionName = "2.2.0"
+        versionCode = 5
+        versionName = "2.3.0"
     }
 
     // OS-58: Supports environment-variable signing credentials with zero-config local fallback

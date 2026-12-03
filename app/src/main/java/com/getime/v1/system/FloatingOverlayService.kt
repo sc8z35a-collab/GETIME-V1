@@ -3,8 +3,10 @@ package com.getime.v1.system
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Canvas
@@ -17,6 +19,7 @@ import android.graphics.Typeface
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
@@ -33,6 +36,7 @@ import com.getime.v1.R
 import com.getime.v1.engine.ChronoEvent
 import com.getime.v1.engine.ChronoListener
 import com.getime.v1.engine.ChronoSnapshot
+import com.getime.v1.hardware.PowerCadencePolicy
 import com.getime.v1.model.AppMode
 import com.getime.v1.model.AppSettings
 import com.getime.v1.model.FontChoice
@@ -47,19 +51,12 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Pure-black translucent minimal pill floating stopwatch overlay.
- * Fixes OS-48..57:
- * - onConfigurationChanged() refreshes density and re-clamps position on rotation/fold/split-screen
- * - Tracks isViewAdded boolean & removes view via removeViewImmediate() (zero zombie pill leak)
- * - Runs as specialUse FGS + onTimeout() so Android 16/17 & HyperOS 3 never kill active overlay
- * - Uses WindowManager.currentWindowMetrics + displayCutout/systemBars insets + SHORT_EDGES cutout mode
- * - Re-clamps layout & flips controlsBar above pill near bottom edge when expanding or resizing S+/S-
- * - Multi-touch activePointerId, cancels pendingSingleTap on drag/long-press, STOPWATCH-only double-tap Lap,
- *   instant single-tap in Timer/Interval, performClick() accessibility
- * - Real frameTimeNanos dt (refresh-rate-independent snap/flash), 1Hz throttle in SECONDS mode
- * - Dynamic pill width measured from textPaint, cached Typeface, zero-alloc TimeCharBuffer drawText
- * - Observes SettingsStore, emits overlay running state to GetimeApp, FLAG_WATCH_OUTSIDE_TOUCH collapses controls,
- *   persists normalized (xFraction, yFraction) position across restarts, >= 42dp chips & PRESTART/Overtime/REST colors
+ * Ultra-low-power pure-black translucent minimal pill floating stopwatch overlay (v2.3.0).
+ * - Suspends rendering completely (0 wakeups) while screen is OFF (ACTION_SCREEN_OFF / ACTION_SCREEN_ON)
+ * - Uses event-driven Handler.postAtTime() (1Hz SECONDS / 10Hz TENTHS / 20Hz ms / 10Hz Battery Saver)
+ *   instead of continuous 120Hz Choreographer VSYNC wakeups; reserves Choreographer strictly for brief
+ *   flashPulse / edge-snap animations (~250ms)
+ * - Eliminates duplicate formatCombinedIntoChars() per frame inside FloatingPillCanvasView.onDraw()
  */
 class FloatingOverlayService : Service(), ChronoListener {
 
@@ -75,10 +72,12 @@ class FloatingOverlayService : Service(), ChronoListener {
     private var foregroundStarted = false
     private var frameLoopActive = false
     private var lastFrameNanos = 0L
-    private var lastSecDrawn = Long.MIN_VALUE
     private var flashPulse = 0f
     private var controlsVisible = false
     private var controlsAbove = false
+    private var isScreenInteractive = true
+    private var isBatterySaver = false
+    private var powerReceiverRegistered = false
 
     // Time-based edge snap state (refresh-rate-independent, OS-54)
     private var snapActive = false
@@ -86,55 +85,118 @@ class FloatingOverlayService : Service(), ChronoListener {
     private var snapTargetX = 0
     private var snapProgress = 1f
 
+    private val screenAndPowerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenInteractive = false
+                    stopOverlayLoop()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenInteractive = true
+                    if (isViewAdded && ::pillView.isInitialized) {
+                        val app = GetimeApp.get(this@FloatingOverlayService)
+                        pillView.updateSnapshot(app.engine.snapshot(), flashPulse)
+                        ensureFrameLoop()
+                    }
+                }
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+                    isBatterySaver = try {
+                        getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
+        }
+    }
+
     private val settingsListener: (AppSettings) -> Unit = { _ ->
         mainHandler.post {
             if (!isRunning || !::pillView.isInitialized) return@post
             pillView.invalidateSizeAndRedraw()
             reclampWindowBounds(snapToEdgeAfter = false)
+            ensureFrameLoop()
         }
+    }
+
+    private val lowPowerTickRunnable = Runnable {
+        if (!frameLoopActive || !isViewAdded || !isScreenInteractive) return@Runnable
+        stepOverlayFrame(SystemClock.uptimeNanos())
     }
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!frameLoopActive || !isViewAdded) return
-            val dt = if (lastFrameNanos == 0L) 1f / 60f
-            else ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
-            lastFrameNanos = frameTimeNanos
+            if (!frameLoopActive || !isViewAdded || !isScreenInteractive) return
+            stepOverlayFrame(frameTimeNanos)
+        }
+    }
 
-            val app = GetimeApp.get(this@FloatingOverlayService)
-            // OS-54: Avoid duplicate engine.tick() contention when MainActivity is foregrounded
-            val snap = if (app.isActivityInForeground) app.engine.snapshot() else app.engine.tick()
-            val settings = app.settingsStore.current
+    private fun stepOverlayFrame(frameTimeNanos: Long) {
+        val dt = if (lastFrameNanos == 0L) 1f / 60f
+        else ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+        lastFrameNanos = frameTimeNanos
 
-            if (flashPulse > 0f) {
-                flashPulse = (flashPulse - dt * 3.8f).coerceAtLeast(0f)
-            }
-            if (snapActive && ::rootContainer.isInitialized && isViewAdded) {
-                snapProgress = (snapProgress + dt * 5.2f).coerceAtMost(1f)
-                val ease = 1f - (1f - snapProgress) * (1f - snapProgress) * (1f - snapProgress)
-                layoutParams.x = (snapStartX + (snapTargetX - snapStartX) * ease).roundToInt()
-                safeUpdateViewLayout()
-                if (snapProgress >= 1f) {
-                    snapActive = false
-                    persistNormalizedPosition(app)
-                }
-            }
+        val app = GetimeApp.get(this)
+        val snap = if (app.isActivityInForeground) app.engine.snapshot() else app.engine.tick()
+        val settings = app.settingsStore.current
 
-            // OS-54: Throttle canvas redraws to 1 Hz in SECONDS precision when idle of animations
-            val isSecOnly = settings.precisionMode == PrecisionMode.SECONDS
-            val curSec = Math.floorDiv(snap.displayNanos, TimeFormatter.NANOS_PER_SECOND)
-            if (!isSecOnly || flashPulse > 0f || snapActive || curSec != lastSecDrawn || snap.state != RunState.RUNNING) {
-                lastSecDrawn = curSec
-                pillView.updateSnapshot(snap, flashPulse)
-            }
-
-            if (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART || flashPulse > 0f || snapActive) {
-                choreographer.postFrameCallback(this)
-            } else {
-                frameLoopActive = false
-                lastFrameNanos = 0L
+        if (flashPulse > 0f) {
+            flashPulse = (flashPulse - dt * 3.8f).coerceAtLeast(0f)
+        }
+        if (snapActive && ::rootContainer.isInitialized && isViewAdded) {
+            snapProgress = (snapProgress + dt * 5.2f).coerceAtMost(1f)
+            val ease = 1f - (1f - snapProgress) * (1f - snapProgress) * (1f - snapProgress)
+            layoutParams.x = (snapStartX + (snapTargetX - snapStartX) * ease).roundToInt()
+            safeUpdateViewLayout()
+            if (snapProgress >= 1f) {
+                snapActive = false
+                persistNormalizedPosition(app)
             }
         }
+
+        pillView.updateSnapshot(snap, flashPulse)
+
+        val animating = flashPulse > 0f || snapActive
+        val targetFps = PowerCadencePolicy.targetOverlayFps(
+            state = snap.state,
+            precision = settings.precisionMode,
+            hasActiveAnimations = animating,
+            isBatterySaver = isBatterySaver
+        )
+
+        if (targetFps <= 0f || !isScreenInteractive) {
+            stopOverlayLoop()
+            return
+        }
+
+        if (animating) {
+            mainHandler.removeCallbacks(lowPowerTickRunnable)
+            choreographer.postFrameCallback(frameCallback)
+        } else {
+            choreographer.removeFrameCallback(frameCallback)
+            val e1 = SystemClock.elapsedRealtimeNanos()
+            val nowUptimeMs = SystemClock.uptimeMillis()
+            val e2 = SystemClock.elapsedRealtimeNanos()
+            val nowMidNs = e1 + ((e2 - e1) ushr 1)
+            val delayMs = PowerCadencePolicy.computeLowPowerDelayMs(
+                targetFps = targetFps,
+                mode = snap.mode,
+                displayNanos = snap.displayNanos,
+                isOvertime = snap.isOvertime,
+                nowElapsedNanos = nowMidNs,
+                nextDeadlineElapsedNanos = app.engine.nextDeadlineElapsedNanos(nowMidNs)
+            )
+            mainHandler.removeCallbacks(lowPowerTickRunnable)
+            mainHandler.postAtTime(lowPowerTickRunnable, nowUptimeMs + delayMs)
+        }
+    }
+
+    private fun stopOverlayLoop() {
+        frameLoopActive = false
+        lastFrameNanos = 0L
+        choreographer.removeFrameCallback(frameCallback)
+        mainHandler.removeCallbacks(lowPowerTickRunnable)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -153,6 +215,10 @@ class FloatingOverlayService : Service(), ChronoListener {
     override fun onCreate() {
         super.onCreate()
         ensureForeground()
+        val pm = getSystemService(PowerManager::class.java)
+        isScreenInteractive = try { pm?.isInteractive != false } catch (_: Exception) { true }
+        isBatterySaver = try { pm?.isPowerSaveMode == true } catch (_: Exception) { false }
+
         val app = GetimeApp.get(this)
         if (!Settings.canDrawOverlays(this)) {
             isRunning = false
@@ -225,6 +291,17 @@ class FloatingOverlayService : Service(), ChronoListener {
             return
         }
 
+        val powerFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        }
+        try {
+            registerReceiver(screenAndPowerReceiver, powerFilter, RECEIVER_NOT_EXPORTED)
+            powerReceiverRegistered = true
+        } catch (_: Exception) {
+        }
+
         app.engine.addListener(this)
         app.settingsStore.addListener(settingsListener)
         pillView.updateSnapshot(app.engine.snapshot(), 0f)
@@ -234,7 +311,6 @@ class FloatingOverlayService : Service(), ChronoListener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // OS-48: Refresh density & re-clamp position immediately on rotation / fold / DPI change
         snapActive = false
         if (::pillView.isInitialized) {
             pillView.invalidateSizeAndRedraw()
@@ -243,17 +319,22 @@ class FloatingOverlayService : Service(), ChronoListener {
     }
 
     override fun onDestroy() {
-        frameLoopActive = false
+        stopOverlayLoop()
         snapActive = false
-        choreographer.removeFrameCallback(frameCallback)
         mainHandler.removeCallbacksAndMessages(null)
+        if (powerReceiverRegistered) {
+            powerReceiverRegistered = false
+            try {
+                unregisterReceiver(screenAndPowerReceiver)
+            } catch (_: Exception) {
+            }
+        }
         val app = GetimeApp.get(this)
         try {
             app.engine.removeListener(this)
             app.settingsStore.removeListener(settingsListener)
         } catch (_: Exception) {
         }
-        // OS-49: Always remove added view via removeViewImmediate regardless of isAttachedToWindow
         if (isViewAdded && ::rootContainer.isInitialized) {
             isViewAdded = false
             try {
@@ -278,7 +359,6 @@ class FloatingOverlayService : Service(), ChronoListener {
     override fun onStateChanged(snapshot: ChronoSnapshot) {
         mainHandler.post {
             if (!isRunning || !::pillView.isInitialized) return@post
-            lastSecDrawn = Long.MIN_VALUE
             pillView.updateSnapshot(snapshot, flashPulse)
             ensureFrameLoop()
         }
@@ -287,7 +367,7 @@ class FloatingOverlayService : Service(), ChronoListener {
     override fun onEvent(event: ChronoEvent, label: String) {
         if (event == ChronoEvent.LAP || event == ChronoEvent.MILESTONE || event == ChronoEvent.PHASE_CHANGE || event == ChronoEvent.FINISHED) {
             mainHandler.post {
-                if (!isRunning) return@post
+                if (!isRunning || !isScreenInteractive) return@post
                 flashPulse = 1f
                 ensureFrameLoop()
             }
@@ -411,12 +491,18 @@ class FloatingOverlayService : Service(), ChronoListener {
     }
 
     private fun ensureFrameLoop() {
+        if (!isScreenInteractive || !isViewAdded) return
         val snap = GetimeApp.get(this).engine.snapshot()
-        if (!frameLoopActive && (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART || flashPulse > 0f || snapActive)) {
-            frameLoopActive = true
-            lastFrameNanos = 0L
-            choreographer.postFrameCallback(frameCallback)
+        val active = snap.state == RunState.RUNNING || snap.state == RunState.PRESTART || flashPulse > 0f || snapActive
+        if (!active) {
+            stopOverlayLoop()
+            return
         }
+        mainHandler.removeCallbacks(lowPowerTickRunnable)
+        choreographer.removeFrameCallback(frameCallback)
+        frameLoopActive = true
+        lastFrameNanos = 0L
+        choreographer.postFrameCallback(frameCallback)
     }
 
     private fun attachPillTouchHandlers(app: GetimeApp) {
@@ -644,6 +730,7 @@ class FloatingOverlayService : Service(), ChronoListener {
         private var cachedFontChoice: FontChoice? = null
         private var cachedTypeface: Typeface? = null
         private var lastCharCount: Int = 0
+        private var cachedFormattedLen: Int = 0
 
         private var snap: ChronoSnapshot = app.engine.snapshot()
         private var flash = 0f
@@ -659,6 +746,7 @@ class FloatingOverlayService : Service(), ChronoListener {
         }
 
         fun invalidateSizeAndRedraw() {
+            cachedFormattedLen = 0
             requestLayout()
             invalidate()
         }
@@ -667,6 +755,7 @@ class FloatingOverlayService : Service(), ChronoListener {
             snap = s
             flash = flashAmt
             val len = formatCombinedIntoChars(app.settingsStore.current)
+            cachedFormattedLen = len
             if (len != lastCharCount) {
                 lastCharCount = len
                 requestLayout()
@@ -708,6 +797,7 @@ class FloatingOverlayService : Service(), ChronoListener {
             ensureTypeface(settings.fontChoice)
             textPaint.textSize = 15.5f * d * scale
             val len = formatCombinedIntoChars(settings)
+            cachedFormattedLen = len
             lastCharCount = len
             val textW = textPaint.measureText(combinedChars, 0, len)
             // OS-55: Dynamic pill width adapts cleanly to HH:MM:SS.cc & negative overtime
@@ -768,7 +858,7 @@ class FloatingOverlayService : Service(), ChronoListener {
                 else -> Color.WHITE
             }
 
-            val len = formatCombinedIntoChars(settings)
+            val len = if (cachedFormattedLen > 0) cachedFormattedLen else formatCombinedIntoChars(settings).also { cachedFormattedLen = it }
             textPaint.getFontMetrics(reusableFm)
             val baseline = h / 2f - (reusableFm.ascent + reusableFm.descent) * 0.5f
             canvas.drawText(combinedChars, 0, len, dotX + 11f * d * scale, baseline, textPaint)

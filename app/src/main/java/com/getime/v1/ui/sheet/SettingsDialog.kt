@@ -512,7 +512,7 @@ class SettingsDialog(
         )
 
         scrollContent.addView(TextView(context).apply {
-            text = "GETIME V1 (v2.2.0) · Android 17.2 API · 0%-Drift · 0-Net"
+            text = "GETIME V1 (v2.3.0) · Android 17.2 API · 0%-Drift · Ultra Eco"
             textSize = 9.5f
             gravity = Gravity.CENTER
             setTextColor(UiKit.TEXT_MUTED)

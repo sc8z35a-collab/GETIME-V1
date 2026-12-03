@@ -156,7 +156,7 @@ class SettingsStore(context: Context) {
 
             liveUpdatesEnabled = safeBoolean("live_updates_enabled", true),
             keepScreenOnWhileRunning = true,
-            autoDimAfterSeconds = 0,
+            autoDimAfterSeconds = 45,
             amoledPixelShift = true,
             showPerfHud = safeBoolean("show_perf_hud", false),
             floatingPillAlpha = safeFloat("floating_pill_alpha", 0.88f),

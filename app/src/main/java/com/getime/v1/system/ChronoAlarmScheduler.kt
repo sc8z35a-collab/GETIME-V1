@@ -9,24 +9,38 @@ import com.getime.v1.GetimeApp
 import com.getime.v1.model.TimeFormatter
 
 /**
- * Schedules a single lightweight AlarmManager wakeup at the next engine transition boundary
- * (PRESTART end, TIMER expiry, INTERVAL phase boundary, or STOPWATCH milestone).
- * Fixes OS-24, OS-25, OS-35, OS-42 without holding a battery-draining 12-hour PARTIAL_WAKE_LOCK.
+ * Deduplicated, zero-WakeLock exact RTC alarm scheduler (v2.3.0).
+ * - Uses USE_EXACT_ALARM (ELAPSED_REALTIME_WAKEUP) so CPU sleeps in Deep Doze until the exact millisecond boundary.
+ * - Caches lastScheduledTriggerMs to eliminate redundant AlarmManager Binder IPCs.
  */
 object ChronoAlarmScheduler {
 
     private const val REQUEST_CODE_ALARM = 401
+    private const val NO_ALARM_SCHEDULED = -1L
+
+    @Volatile
+    private var lastScheduledTriggerMs: Long = NO_ALARM_SCHEDULED
+
+    fun canScheduleExactAlarms(context: Context): Boolean {
+        val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return false
+        return try {
+            alarmManager.canScheduleExactAlarms()
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun sync(context: Context) {
         val app = GetimeApp.get(context)
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
-        val pi = alarmPendingIntent(context)
         val nowNs = SystemClock.elapsedRealtimeNanos()
         val deadlineNs = app.engine.nextDeadlineElapsedNanos(nowNs)
 
         if (deadlineNs == null) {
+            if (lastScheduledTriggerMs == NO_ALARM_SCHEDULED) return
+            lastScheduledTriggerMs = NO_ALARM_SCHEDULED
             try {
-                alarmManager.cancel(pi)
+                alarmManager.cancel(alarmPendingIntent(context))
             } catch (_: Exception) {
             }
             return
@@ -34,15 +48,20 @@ object ChronoAlarmScheduler {
 
         val triggerMs = ((deadlineNs + 500_000L) / TimeFormatter.NANOS_PER_MILLI)
             .coerceAtLeast(SystemClock.elapsedRealtime() + 1L)
+        if (triggerMs == lastScheduledTriggerMs) return
+
+        val pi = alarmPendingIntent(context)
         try {
             if (alarmManager.canScheduleExactAlarms()) {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerMs, pi)
             } else {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerMs, pi)
             }
+            lastScheduledTriggerMs = triggerMs
         } catch (_: SecurityException) {
             try {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerMs, pi)
+                lastScheduledTriggerMs = triggerMs
             } catch (_: Exception) {
             }
         } catch (_: Exception) {
@@ -50,6 +69,8 @@ object ChronoAlarmScheduler {
     }
 
     fun cancel(context: Context) {
+        if (lastScheduledTriggerMs == NO_ALARM_SCHEDULED) return
+        lastScheduledTriggerMs = NO_ALARM_SCHEDULED
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
         try {
             alarmManager.cancel(alarmPendingIntent(context))
