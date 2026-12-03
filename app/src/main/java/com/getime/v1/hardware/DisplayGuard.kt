@@ -9,14 +9,24 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Manages AMOLED screen protection: Keep-Screen-On while running,
- * optional inactivity auto-dimming, and imperceptible 1-2px burn-in pixel shift.
+ * AMOLED display guard (BUG-26 fix):
+ * - Avoids redundant window flag churn per frame
+ * - Resets inactivity timer cleanly on resume/interaction
+ * - Zero-alloc cached 1-2dp circular burn-in pixel shift
  */
 class DisplayGuard(private val activity: Activity) {
 
+    @Volatile
     private var lastInteractionMs: Long = SystemClock.elapsedRealtime()
     private var isDimmed: Boolean = false
+    private var isKeepScreenOnApplied: Boolean = false
     private val density: Float = activity.resources.displayMetrics.density
+
+    private var cachedStep: Long = -1L
+    var shiftX: Float = 0f
+        private set
+    var shiftY: Float = 0f
+        private set
 
     fun recordUserInteraction() {
         lastInteractionMs = SystemClock.elapsedRealtime()
@@ -25,13 +35,16 @@ class DisplayGuard(private val activity: Activity) {
         }
     }
 
-    fun update(settings: AppSettings, state: RunState) {
+    fun updateOnUiThread(settings: AppSettings, state: RunState) {
         val keepOn = settings.keepScreenOnWhileRunning &&
             (state == RunState.RUNNING || state == RunState.PRESTART)
-        if (keepOn) {
-            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (keepOn != isKeepScreenOnApplied) {
+            isKeepScreenOnApplied = keepOn
+            if (keepOn) {
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
         }
 
         val dimSec = settings.autoDimAfterSeconds
@@ -46,14 +59,22 @@ class DisplayGuard(private val activity: Activity) {
     }
 
     /**
-     * Computes imperceptible sub-2dp circular pixel drift every 15 seconds to protect POCO F7 AMOLED.
+     * Thread-safe zero-allocation update of circular AMOLED pixel shift every 15s.
      */
-    fun pixelShiftOffset(settings: AppSettings, state: RunState): Pair<Float, Float> {
-        if (!settings.amoledPixelShift || state != RunState.RUNNING) return 0f to 0f
+    fun refreshPixelShift(settings: AppSettings, state: RunState) {
+        if (!settings.amoledPixelShift || state != RunState.RUNNING) {
+            shiftX = 0f
+            shiftY = 0f
+            return
+        }
         val step = (SystemClock.elapsedRealtime() / 15_000L) % 24L
-        val angle = (step.toDouble() / 24.0) * Math.PI * 2.0
-        val radiusPx = 1.6f * density
-        return (cos(angle).toFloat() * radiusPx) to (sin(angle).toFloat() * radiusPx)
+        if (step != cachedStep) {
+            cachedStep = step
+            val angle = (step.toDouble() / 24.0) * Math.PI * 2.0
+            val radiusPx = 1.6f * density
+            shiftX = cos(angle).toFloat() * radiusPx
+            shiftY = sin(angle).toFloat() * radiusPx
+        }
     }
 
     private fun applyDimBrightness() {
@@ -64,6 +85,7 @@ class DisplayGuard(private val activity: Activity) {
     }
 
     fun restoreBrightness() {
+        if (!isDimmed) return
         isDimmed = false
         val lp = activity.window.attributes
         lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE

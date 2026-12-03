@@ -3,6 +3,7 @@ package com.getime.v1.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.getime.v1.model.*
+import java.util.concurrent.CopyOnWriteArraySet
 
 class SettingsStore(context: Context) {
 
@@ -13,7 +14,8 @@ class SettingsStore(context: Context) {
     var current: AppSettings = load()
         private set
 
-    private val listeners = mutableSetOf<(AppSettings) -> Unit>()
+    private val listeners = CopyOnWriteArraySet<(AppSettings) -> Unit>()
+    private val updateLock = Any()
 
     fun addListener(listener: (AppSettings) -> Unit) {
         listeners.add(listener)
@@ -24,9 +26,13 @@ class SettingsStore(context: Context) {
     }
 
     fun update(transform: (AppSettings) -> AppSettings): AppSettings {
-        val next = transform(current)
-        current = next
-        save(next)
+        val next = synchronized(updateLock) {
+            val updated = transform(current)
+            if (updated == current) return updated
+            current = updated
+            save(updated)
+            updated
+        }
         listeners.forEach { it(next) }
         return next
     }
@@ -38,6 +44,14 @@ class SettingsStore(context: Context) {
             .filter { it > 0 }
             .distinct()
             .sorted()
+
+        // Gracefully migrate legacy MORPH_TWO_BUTTON enum name to DUAL_FIXED
+        val rawLayout = prefs.getString("button_layout_mode", null)
+        val layoutMode = if (rawLayout == "MORPH_TWO_BUTTON") {
+            ButtonLayoutMode.DUAL_FIXED
+        } else {
+            enumByName(rawLayout, ButtonLayoutMode.DUAL_FIXED)
+        }
 
         return AppSettings(
             accentPreset = enumByName(prefs.getString("accent_preset", null), AccentPreset.BRAUN_ORANGE),
@@ -55,12 +69,10 @@ class SettingsStore(context: Context) {
             digitRollTransition = prefs.getBoolean("digit_roll_transition", false),
             showChronoRing = prefs.getBoolean("show_chrono_ring", true),
             showLapMarkersOnRing = prefs.getBoolean("show_lap_markers_on_ring", true),
-            showCurrentLapSubline = prefs.getBoolean("show_current_lap_subline", true),
-            showDowntimeSubline = prefs.getBoolean("show_downtime_subline", true),
             hudMirrorMode = prefs.getBoolean("hud_mirror_mode", false),
 
             touchTriggerMode = enumByName(prefs.getString("touch_trigger_mode", null), TouchTriggerMode.ACTION_DOWN_ZERO_LATENCY),
-            buttonLayoutMode = enumByName(prefs.getString("button_layout_mode", null), ButtonLayoutMode.MORPH_TWO_BUTTON),
+            buttonLayoutMode = layoutMode,
             swapButtonsLeftRight = prefs.getBoolean("swap_buttons_lr", false),
             bottomThumbOffsetDp = prefs.getInt("bottom_thumb_offset_dp", 0).coerceIn(-24, 72),
             volumeUpAction = enumByName(prefs.getString("vol_up_action", null), VolumeKeyAction.START_STOP),
@@ -69,11 +81,12 @@ class SettingsStore(context: Context) {
 
             hapticsEnabled = prefs.getBoolean("haptics_enabled", true),
             hapticProfile = enumByName(prefs.getString("haptic_profile", null), HapticProfile.MECHANICAL_CHRONO),
-            hapticIntensity = prefs.getFloat("haptic_intensity", 0.85f).coerceIn(0f, 1f),
+            hapticIntensity = prefs.getFloat("haptic_intensity", 0.90f).coerceIn(0f, 1f),
             hapticOnStartStop = prefs.getBoolean("haptic_on_start_stop", true),
             hapticOnLap = prefs.getBoolean("haptic_on_lap", true),
             hapticOnReset = prefs.getBoolean("haptic_on_reset", true),
             hapticOnMilestone = prefs.getBoolean("haptic_on_milestone", true),
+            hapticOnRelease = prefs.getBoolean("haptic_on_release", true),
             milestone = MilestoneConfig(
                 enabled = prefs.getBoolean("milestone_enabled", false),
                 intervalSeconds = prefs.getInt("milestone_interval_sec", 60).coerceAtLeast(0),
@@ -98,6 +111,7 @@ class SettingsStore(context: Context) {
             keepScreenOnWhileRunning = prefs.getBoolean("keep_screen_on", true),
             autoDimAfterSeconds = prefs.getInt("auto_dim_after_sec", 0).coerceAtLeast(0),
             amoledPixelShift = prefs.getBoolean("amoled_pixel_shift", true),
+            showPerfHud = prefs.getBoolean("show_perf_hud", false),
             floatingPillAlpha = prefs.getFloat("floating_pill_alpha", 0.88f).coerceIn(0.30f, 1.0f),
             floatingPillScale = prefs.getFloat("floating_pill_scale", 1.0f).coerceIn(0.75f, 1.45f),
 
@@ -124,8 +138,6 @@ class SettingsStore(context: Context) {
             putBoolean("digit_roll_transition", s.digitRollTransition)
             putBoolean("show_chrono_ring", s.showChronoRing)
             putBoolean("show_lap_markers_on_ring", s.showLapMarkersOnRing)
-            putBoolean("show_current_lap_subline", s.showCurrentLapSubline)
-            putBoolean("show_downtime_subline", s.showDowntimeSubline)
             putBoolean("hud_mirror_mode", s.hudMirrorMode)
 
             putString("touch_trigger_mode", s.touchTriggerMode.name)
@@ -143,6 +155,7 @@ class SettingsStore(context: Context) {
             putBoolean("haptic_on_lap", s.hapticOnLap)
             putBoolean("haptic_on_reset", s.hapticOnReset)
             putBoolean("haptic_on_milestone", s.hapticOnMilestone)
+            putBoolean("haptic_on_release", s.hapticOnRelease)
             putBoolean("milestone_enabled", s.milestone.enabled)
             putInt("milestone_interval_sec", s.milestone.intervalSeconds)
             putString("milestone_custom", s.milestone.customSecondsList.joinToString(","))
@@ -163,6 +176,7 @@ class SettingsStore(context: Context) {
             putBoolean("keep_screen_on", s.keepScreenOnWhileRunning)
             putInt("auto_dim_after_sec", s.autoDimAfterSeconds)
             putBoolean("amoled_pixel_shift", s.amoledPixelShift)
+            putBoolean("show_perf_hud", s.showPerfHud)
             putFloat("floating_pill_alpha", s.floatingPillAlpha)
             putFloat("floating_pill_scale", s.floatingPillScale)
 

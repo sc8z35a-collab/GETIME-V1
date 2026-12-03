@@ -12,8 +12,7 @@ import com.getime.v1.model.LapRecord
 import kotlin.math.roundToInt
 
 /**
- * Minimal high-precision lap trend sparkline with average dashed baseline,
- * best-lap accent node, and worst-lap subtle node.
+ * Minimal lap trend sparkline (BUG-30 fix: centers horizontal flatline cleanly when all laps are equal).
  */
 class SparklineView(context: Context) : View(context) {
 
@@ -49,7 +48,7 @@ class SparklineView(context: Context) : View(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
-        val h = resolveSize((78 * density).roundToInt(), heightMeasureSpec)
+        val h = resolveSize((76 * density).roundToInt(), heightMeasureSpec)
         setMeasuredDimension(w, h)
     }
 
@@ -69,21 +68,20 @@ class SparklineView(context: Context) : View(context) {
             if (l.lapNanos < minV) minV = l.lapNanos
             if (l.lapNanos > maxV) maxV = l.lapNanos
         }
+        val flat = (maxV == minV)
         val range = (maxV - minV).coerceAtLeast(1L).toDouble()
 
-        // Note: Lower lap time is faster -> plot faster higher or natural? Natural (higher value = higher Y) is intuitive
         fun yFor(nanos: Long): Float {
+            if (flat) return padV + plotH * 0.5f
             val norm = ((nanos - minV).toDouble() / range).toFloat()
             return padV + plotH * (1f - norm)
         }
 
-        // Average baseline
         avgPaint.strokeWidth = 1f * density
         avgPaint.color = 0x44FFFFFF
         val avgY = yFor(avgNanos)
         canvas.drawLine(padH, avgY, w - padH, avgY, avgPaint)
 
-        // Build polyline & subtle area fill
         linePath.reset()
         areaPath.reset()
         val count = laps.size
@@ -114,7 +112,6 @@ class SparklineView(context: Context) : View(context) {
         linePaint.color = 0xCCFFFFFF.toInt()
         canvas.drawPath(linePath, linePaint)
 
-        // Highlight best (fastest = accent) & worst (slowest = dim ring)
         for (i in 0 until count) {
             val lap = laps[i]
             val x = padH + plotW * (i.toFloat() / (count - 1).toFloat())

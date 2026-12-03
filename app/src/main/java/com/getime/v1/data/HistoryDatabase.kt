@@ -8,6 +8,11 @@ import com.getime.v1.model.AppMode
 import com.getime.v1.model.LapRecord
 import com.getime.v1.model.SessionRecord
 
+/**
+ * Zero-ORM SQLite WAL HistoryDatabase.
+ * - BUG-11 fixed: SQLiteStatement is closed safely via .use {}
+ * - BUG-12 fixed: querySessionSummaries() eliminates N+1 queries via single LEFT JOIN aggregation
+ */
 class HistoryDatabase(context: Context) :
     SQLiteOpenHelper(context, "getime_v1_history.db", null, 1) {
 
@@ -53,7 +58,6 @@ class HistoryDatabase(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // v1 schema
     }
 
     fun insertSession(session: SessionRecord): Long {
@@ -71,23 +75,25 @@ class HistoryDatabase(context: Context) :
             }
             val sessionId = db.insert("sessions", null, sv)
             if (sessionId > 0L && session.laps.isNotEmpty()) {
-                val stmt = db.compileStatement(
+                // BUG-11 fix: always close compiled native SQLiteStatement via use {}
+                db.compileStatement(
                     "INSERT INTO laps (session_id, lap_index, split_nanos, lap_nanos, delta_nanos, note, recorded_epoch_ms) VALUES (?, ?, ?, ?, ?, ?, ?)"
-                )
-                for (lap in session.laps) {
-                    stmt.clearBindings()
-                    stmt.bindLong(1, sessionId)
-                    stmt.bindLong(2, lap.index.toLong())
-                    stmt.bindLong(3, lap.splitNanos)
-                    stmt.bindLong(4, lap.lapNanos)
-                    if (lap.deltaFromPrevNanos != null) {
-                        stmt.bindLong(5, lap.deltaFromPrevNanos)
-                    } else {
-                        stmt.bindNull(5)
+                ).use { stmt ->
+                    for (lap in session.laps) {
+                        stmt.clearBindings()
+                        stmt.bindLong(1, sessionId)
+                        stmt.bindLong(2, lap.index.toLong())
+                        stmt.bindLong(3, lap.splitNanos)
+                        stmt.bindLong(4, lap.lapNanos)
+                        if (lap.deltaFromPrevNanos != null) {
+                            stmt.bindLong(5, lap.deltaFromPrevNanos)
+                        } else {
+                            stmt.bindNull(5)
+                        }
+                        stmt.bindString(6, lap.note)
+                        stmt.bindLong(7, lap.recordedEpochMillis)
+                        stmt.executeInsert()
                     }
-                    stmt.bindString(6, lap.note)
-                    stmt.bindLong(7, lap.recordedEpochMillis)
-                    stmt.executeInsert()
                 }
             }
             db.setTransactionSuccessful()
@@ -121,36 +127,39 @@ class HistoryDatabase(context: Context) :
         }
     }
 
-    fun querySessions(searchQuery: String = "", tagFilter: String = ""): List<SessionRecord> {
+    /**
+     * BUG-12 fix: Single-query session summary loader (eliminates N+1 queries for instant scroll).
+     */
+    fun querySessionSummaries(searchQuery: String = "", tagFilter: String = ""): List<SessionRecord> {
         val db = readableDatabase
         val whereParts = mutableListOf<String>()
         val args = mutableListOf<String>()
 
         if (searchQuery.isNotBlank()) {
-            whereParts.add("(title LIKE ? OR tag LIKE ?)")
+            whereParts.add("(s.title LIKE ? OR s.tag LIKE ?)")
             val q = "%${searchQuery.trim()}%"
             args.add(q)
             args.add(q)
         }
         if (tagFilter.isNotBlank()) {
-            whereParts.add("tag = ?")
+            whereParts.add("s.tag = ?")
             args.add(tagFilter)
         }
 
-        val whereClause = if (whereParts.isEmpty()) null else whereParts.joinToString(" AND ")
-        val sessions = mutableListOf<SessionRecord>()
+        val whereSql = if (whereParts.isEmpty()) "" else "WHERE ${whereParts.joinToString(" AND ")}"
+        val sql = """
+            SELECT s.id, s.title, s.tag, s.mode, s.total_nanos, s.downtime_nanos, s.created_epoch_ms, s.distance_meters,
+                   COUNT(l.id) AS lap_cnt
+            FROM sessions s
+            LEFT JOIN laps l ON l.session_id = s.id
+            $whereSql
+            GROUP BY s.id
+            ORDER BY s.created_epoch_ms DESC
+        """.trimIndent()
 
-        db.query(
-            "sessions",
-            arrayOf("id", "title", "tag", "mode", "total_nanos", "downtime_nanos", "created_epoch_ms", "distance_meters"),
-            whereClause,
-            if (args.isEmpty()) null else args.toTypedArray(),
-            null,
-            null,
-            "created_epoch_ms DESC"
-        ).use { c ->
+        val sessions = mutableListOf<SessionRecord>()
+        db.rawQuery(sql, if (args.isEmpty()) null else args.toTypedArray()).use { c ->
             while (c.moveToNext()) {
-                val id = c.getLong(0)
                 val mode = try {
                     AppMode.valueOf(c.getString(3))
                 } catch (_: Throwable) {
@@ -158,7 +167,7 @@ class HistoryDatabase(context: Context) :
                 }
                 sessions.add(
                     SessionRecord(
-                        id = id,
+                        id = c.getLong(0),
                         title = c.getString(1),
                         tag = c.getString(2),
                         mode = mode,
@@ -166,12 +175,44 @@ class HistoryDatabase(context: Context) :
                         downtimeNanos = c.getLong(5),
                         createdEpochMillis = c.getLong(6),
                         distanceMeters = c.getDouble(7),
-                        laps = queryLapsForSession(db, id)
+                        lapCount = c.getInt(8),
+                        laps = emptyList()
                     )
                 )
             }
         }
         return sessions
+    }
+
+    fun loadSessionWithLaps(sessionId: Long): SessionRecord? {
+        val db = readableDatabase
+        db.query(
+            "sessions",
+            arrayOf("id", "title", "tag", "mode", "total_nanos", "downtime_nanos", "created_epoch_ms", "distance_meters"),
+            "id = ?",
+            arrayOf(sessionId.toString()),
+            null, null, null
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val mode = try {
+                AppMode.valueOf(c.getString(3))
+            } catch (_: Throwable) {
+                AppMode.STOPWATCH
+            }
+            val laps = queryLapsForSession(db, sessionId)
+            return SessionRecord(
+                id = c.getLong(0),
+                title = c.getString(1),
+                tag = c.getString(2),
+                mode = mode,
+                totalNanos = c.getLong(4),
+                downtimeNanos = c.getLong(5),
+                createdEpochMillis = c.getLong(6),
+                distanceMeters = c.getDouble(7),
+                lapCount = laps.size,
+                laps = laps
+            )
+        }
     }
 
     fun queryAllTags(): List<String> {
@@ -185,12 +226,6 @@ class HistoryDatabase(context: Context) :
             }
         }
         return tags
-    }
-
-    fun getSessionCount(): Int {
-        readableDatabase.rawQuery("SELECT COUNT(*) FROM sessions", null).use { c ->
-            return if (c.moveToFirst()) c.getInt(0) else 0
-        }
     }
 
     private fun queryLapsForSession(db: SQLiteDatabase, sessionId: Long): List<LapRecord> {

@@ -5,8 +5,6 @@ import com.getime.v1.model.LapRecord
 import com.getime.v1.model.PrecisionMode
 import com.getime.v1.model.SessionRecord
 import com.getime.v1.model.TimeFormatter
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.sqrt
 
@@ -156,13 +154,16 @@ object LapAnalyzer {
         }
     }
 
+    private val COMPARE_DATE_FMT: java.time.format.DateTimeFormatter =
+        java.time.format.DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm")
+
     fun formatComparison(a: SessionRecord, b: SessionRecord, precision: PrecisionMode): String {
-        val df = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.JAPAN)
+        val zone = java.time.ZoneId.systemDefault()
         val diff = a.totalNanos - b.totalNanos
         return buildString {
             appendLine("比較: ${a.title} vs ${b.title}")
-            appendLine("A: ${TimeFormatter.formatCompact(a.totalNanos, precision)} (${df.format(Date(a.createdEpochMillis))})")
-            appendLine("B: ${TimeFormatter.formatCompact(b.totalNanos, precision)} (${df.format(Date(b.createdEpochMillis))})")
+            appendLine("A: ${TimeFormatter.formatCompact(a.totalNanos, precision)} (${COMPARE_DATE_FMT.format(java.time.Instant.ofEpochMilli(a.createdEpochMillis).atZone(zone))})")
+            appendLine("B: ${TimeFormatter.formatCompact(b.totalNanos, precision)} (${COMPARE_DATE_FMT.format(java.time.Instant.ofEpochMilli(b.createdEpochMillis).atZone(zone))})")
             appendLine("合計差 (A - B): ${TimeFormatter.formatDelta(diff, precision)}")
             val maxLaps = maxOf(a.laps.size, b.laps.size)
             if (maxLaps > 0) {

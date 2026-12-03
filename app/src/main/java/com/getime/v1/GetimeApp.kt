@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import com.getime.v1.data.HistoryDatabase
 import com.getime.v1.data.SettingsStore
 import com.getime.v1.data.StateCheckpointStore
@@ -34,6 +36,8 @@ class GetimeApp : Application(), ChronoListener {
         private set
     lateinit var engine: ChronoEngine
         private set
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     var isActivityInForeground: Boolean = false
@@ -79,14 +83,19 @@ class GetimeApp : Application(), ChronoListener {
     }
 
     override fun onStateChanged(snapshot: ChronoSnapshot) {
-        ChronoWidgetProvider.updateAll(this)
-        ChronoTileService.requestSync(this)
+        // Dispatch OS binder/service interactions safely onto the main thread (BUG-07/08 guard)
+        mainHandler.post {
+            ChronoWidgetProvider.updateAll(this)
+            ChronoTileService.requestSync(this)
 
-        val settings = settingsStore.current
-        if (settings.liveUpdatesEnabled && (snapshot.state == RunState.RUNNING || snapshot.state == RunState.PRESTART || snapshot.state == RunState.PAUSED)) {
-            ChronoForegroundService.sync(this)
-        } else {
-            ChronoForegroundService.stop(this)
+            val settings = settingsStore.current
+            val needService = settings.liveUpdatesEnabled &&
+                (snapshot.state == RunState.RUNNING || snapshot.state == RunState.PRESTART || snapshot.state == RunState.PAUSED)
+            if (needService) {
+                ChronoForegroundService.sync(this)
+            } else {
+                ChronoForegroundService.stop(this)
+            }
         }
     }
 
@@ -99,7 +108,11 @@ class GetimeApp : Application(), ChronoListener {
             ChronoEvent.RESET -> hapticEngine.playReset(settings)
             ChronoEvent.MILESTONE -> hapticEngine.playMilestone(settings)
             ChronoEvent.PHASE_CHANGE -> hapticEngine.playPhaseOrFinish(settings, isFinalFinish = false)
-            ChronoEvent.FINISHED -> hapticEngine.playPhaseOrFinish(settings, isFinalFinish = true)
+            ChronoEvent.FINISHED -> {
+                hapticEngine.playPhaseOrFinish(settings, isFinalFinish = true)
+                // BUG-24 fix: immediately refresh widget on timer finish/overtime transition
+                mainHandler.post { ChronoWidgetProvider.updateAll(this) }
+            }
             ChronoEvent.PRESTART_TICK -> hapticEngine.playPrestartTick(settings)
         }
     }
@@ -108,8 +121,12 @@ class GetimeApp : Application(), ChronoListener {
 
     fun toggleFloatingOverlay(enable: Boolean) {
         if (enable) {
-            val intent = Intent(this, FloatingOverlayService::class.java)
-            startService(intent)
+            if (!FloatingOverlayService.isRunning) {
+                try {
+                    startService(Intent(this, FloatingOverlayService::class.java))
+                } catch (_: Throwable) {
+                }
+            }
         } else {
             stopService(Intent(this, FloatingOverlayService::class.java))
         }

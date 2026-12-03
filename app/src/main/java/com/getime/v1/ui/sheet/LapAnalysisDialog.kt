@@ -140,13 +140,21 @@ class LapAnalysisDialog(
                 marginStart = UiKit.dp(context, 10f)
             }
         }
+        var pendingSave: Runnable? = null
         distInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 val meters = s?.toString()?.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
-                app.settingsStore.update { it.copy(lastDistanceMeters = meters) }
                 updatePaceText(meters)
+                pendingSave?.let { distInput.removeCallbacks(it) }
+                val saveTask = Runnable {
+                    if (app.settingsStore.current.lastDistanceMeters != meters) {
+                        app.settingsStore.update { it.copy(lastDistanceMeters = meters) }
+                    }
+                }
+                pendingSave = saveTask
+                distInput.postDelayed(saveTask, 300L)
             }
         })
         paceBar.addView(distInput)
