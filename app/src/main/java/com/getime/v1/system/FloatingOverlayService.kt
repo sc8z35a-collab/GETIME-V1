@@ -31,12 +31,11 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Pure-black translucent minimal pill floating stopwatch overlay (Q24-A / Q40-A).
- * - Single tap: Start / Stop
- * - Double tap: Lap
- * - Drag: Smoothly move and snap to nearest screen edge
- * - Long press: Inline micro controls (size, alpha, open app, close)
- * Zero resources consumed when not active.
+ * Pure-black translucent minimal pill floating stopwatch overlay.
+ * Fixes:
+ * - BUG-08: Always dispatches ChronoListener callbacks onto mainHandler (zero CalledFromWrongThreadException).
+ * - BUG-09: Clamps drag coordinates safely inside visible screen bounds & uses cancellable Choreographer snap.
+ * - BUG-10: Explicit START_NOT_STICKY & guarded WindowManager.addView() against revoked overlay permission.
  */
 class FloatingOverlayService : Service(), ChronoListener {
 
@@ -52,6 +51,12 @@ class FloatingOverlayService : Service(), ChronoListener {
     private var flashPulse = 0f
     private var controlsVisible = false
 
+    // Cancellable edge snap state (BUG-09 fix)
+    private var snapActive = false
+    private var snapStartX = 0
+    private var snapTargetX = 0
+    private var snapProgress = 1f
+
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!frameLoopActive) return
@@ -60,9 +65,20 @@ class FloatingOverlayService : Service(), ChronoListener {
             if (flashPulse > 0f) {
                 flashPulse = (flashPulse - 0.06f).coerceAtLeast(0f)
             }
+            if (snapActive && ::rootContainer.isInitialized && rootContainer.isAttachedToWindow) {
+                snapProgress = (snapProgress + 0.10f).coerceAtMost(1f)
+                val ease = 1f - (1f - snapProgress) * (1f - snapProgress) * (1f - snapProgress)
+                layoutParams.x = (snapStartX + (snapTargetX - snapStartX) * ease).roundToInt()
+                try {
+                    wm.updateViewLayout(rootContainer, layoutParams)
+                } catch (_: Throwable) {
+                }
+                if (snapProgress >= 1f) snapActive = false
+            }
+
             pillView.updateSnapshot(snap, flashPulse)
 
-            if (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART || flashPulse > 0f) {
+            if (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART || flashPulse > 0f || snapActive) {
                 choreographer.postFrameCallback(this)
             } else {
                 frameLoopActive = false
@@ -70,13 +86,21 @@ class FloatingOverlayService : Service(), ChronoListener {
         }
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // BUG-10 fix: never auto-restart as zombie if OS kills service or permission is revoked
+        if (!Settings.canDrawOverlays(this)) {
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
     override fun onCreate() {
         super.onCreate()
         if (!Settings.canDrawOverlays(this)) {
+            isRunning = false
             stopSelf()
             return
         }
-        isRunning = true
         wm = getSystemService(WindowManager::class.java)
         val app = GetimeApp.get(this)
 
@@ -107,7 +131,14 @@ class FloatingOverlayService : Service(), ChronoListener {
         }
 
         attachPillTouchHandlers(app, density)
-        wm.addView(rootContainer, layoutParams)
+        try {
+            wm.addView(rootContainer, layoutParams)
+            isRunning = true
+        } catch (_: Throwable) {
+            isRunning = false
+            stopSelf()
+            return
+        }
         app.engine.addListener(this)
         pillView.updateSnapshot(app.engine.snapshot(), 0f)
         ensureFrameLoop()
@@ -115,6 +146,7 @@ class FloatingOverlayService : Service(), ChronoListener {
 
     override fun onDestroy() {
         frameLoopActive = false
+        snapActive = false
         choreographer.removeFrameCallback(frameCallback)
         mainHandler.removeCallbacksAndMessages(null)
         try {
@@ -134,20 +166,27 @@ class FloatingOverlayService : Service(), ChronoListener {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStateChanged(snapshot: ChronoSnapshot) {
-        pillView.updateSnapshot(snapshot, flashPulse)
-        ensureFrameLoop()
+        // BUG-08 fix: always marshal onto main thread
+        mainHandler.post {
+            if (!isRunning || !::pillView.isInitialized) return@post
+            pillView.updateSnapshot(snapshot, flashPulse)
+            ensureFrameLoop()
+        }
     }
 
     override fun onEvent(event: ChronoEvent, label: String) {
         if (event == ChronoEvent.LAP || event == ChronoEvent.MILESTONE || event == ChronoEvent.PHASE_CHANGE || event == ChronoEvent.FINISHED) {
-            flashPulse = 1f
-            ensureFrameLoop()
+            mainHandler.post {
+                if (!isRunning) return@post
+                flashPulse = 1f
+                ensureFrameLoop()
+            }
         }
     }
 
     private fun ensureFrameLoop() {
         val snap = GetimeApp.get(this).engine.snapshot()
-        if (!frameLoopActive && (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART || flashPulse > 0f)) {
+        if (!frameLoopActive && (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART || flashPulse > 0f || snapActive)) {
             frameLoopActive = true
             choreographer.postFrameCallback(frameCallback)
         }
@@ -175,6 +214,7 @@ class FloatingOverlayService : Service(), ChronoListener {
         pillView.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapActive = false // BUG-09 fix: cancel any active edge snap immediately on touch
                     initialX = layoutParams.x
                     initialY = layoutParams.y
                     downRawX = ev.rawX
@@ -192,20 +232,28 @@ class FloatingOverlayService : Service(), ChronoListener {
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
                     if (isDragging) {
-                        layoutParams.x = (initialX + dx).roundToInt()
-                        layoutParams.y = (initialY + dy).roundToInt()
-                        wm.updateViewLayout(rootContainer, layoutParams)
+                        val metrics = resources.displayMetrics
+                        val viewW = rootContainer.width.coerceAtLeast((120 * density).roundToInt())
+                        val viewH = rootContainer.height.coerceAtLeast((44 * density).roundToInt())
+                        val minY = (36 * density).roundToInt()
+                        val maxY = (metrics.heightPixels - viewH - (48 * density).roundToInt()).coerceAtLeast(minY)
+                        val maxX = (metrics.widthPixels - viewW).coerceAtLeast(0)
+                        layoutParams.x = (initialX + dx).roundToInt().coerceIn(0, maxX)
+                        layoutParams.y = (initialY + dy).roundToInt().coerceIn(minY, maxY)
+                        try {
+                            wm.updateViewLayout(rootContainer, layoutParams)
+                        } catch (_: Throwable) {
+                        }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (isDragging) {
-                        snapToEdge(density)
+                        startSnapToEdge(density)
                     } else if (!longPressed && ev.actionMasked == MotionEvent.ACTION_UP) {
                         val now = SystemClock.uptimeMillis()
                         if (now - lastTapMs < 240L) {
-                            // Double tap -> Lap
                             pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
                             pendingSingleTap = null
                             lastTapMs = 0L
@@ -229,27 +277,16 @@ class FloatingOverlayService : Service(), ChronoListener {
         }
     }
 
-    private fun snapToEdge(density: Float) {
+    private fun startSnapToEdge(density: Float) {
         val screenW = resources.displayMetrics.widthPixels
         val margin = (10 * density).roundToInt()
         val viewW = rootContainer.width.coerceAtLeast((130 * density).roundToInt())
         val center = layoutParams.x + viewW / 2
-        val targetX = if (center < screenW / 2) margin else (screenW - viewW - margin).coerceAtLeast(margin)
-        val startX = layoutParams.x
-        val steps = 12
-        for (i in 1..steps) {
-            val t = i.toFloat() / steps
-            val ease = 1f - (1f - t) * (1f - t) * (1f - t)
-            mainHandler.postDelayed({
-                if (rootContainer.isAttachedToWindow) {
-                    layoutParams.x = (startX + (targetX - startX) * ease).roundToInt()
-                    try {
-                        wm.updateViewLayout(rootContainer, layoutParams)
-                    } catch (_: Throwable) {
-                    }
-                }
-            }, i * 10L)
-        }
+        snapStartX = layoutParams.x
+        snapTargetX = if (center < screenW / 2) margin else (screenW - viewW - margin).coerceAtLeast(margin)
+        snapProgress = 0f
+        snapActive = true
+        ensureFrameLoop()
     }
 
     private fun buildMiniControlsBar(app: GetimeApp, density: Float): LinearLayout {
@@ -267,9 +304,7 @@ class FloatingOverlayService : Service(), ChronoListener {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (6 * density).roundToInt()
-            }
+            ).apply { topMargin = (6 * density).roundToInt() }
         }
 
         fun makeChip(label: String, color: Int = 0xFFFFFFFF.toInt(), onClick: () -> Unit): TextView {
@@ -324,9 +359,7 @@ class FloatingOverlayService : Service(), ChronoListener {
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            fontFeatureSettings = "tnum"
-        }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { fontFeatureSettings = "tnum" }
         private val rect = RectF()
         private var snap: ChronoSnapshot = app.engine.snapshot()
         private var flash = 0f
@@ -366,7 +399,6 @@ class FloatingOverlayService : Service(), ChronoListener {
             }
             canvas.drawRoundRect(rect, h / 2f, h / 2f, borderPaint)
 
-            // Active status dot
             val dotR = 3.5f * density * scale
             val dotX = 16f * density * scale
             val dotY = h / 2f
@@ -377,14 +409,13 @@ class FloatingOverlayService : Service(), ChronoListener {
             }
             canvas.drawCircle(dotX, dotY, dotR, dotPaint)
 
-            // Monospace tabular time readout
             textPaint.typeface = app.fontManager.getTypeface(settings.fontChoice, 500, 18)
             textPaint.textSize = 15.5f * density * scale
             textPaint.color = if (snap.state == RunState.PAUSED) 0xB3FFFFFF.toInt() else 0xFFFFFFFF.toInt()
             val prec = if (settings.precisionMode == PrecisionMode.SECONDS) PrecisionMode.SECONDS else PrecisionMode.HUNDREDTHS
             val text = TimeFormatter.formatCompact(snap.displayNanos, prec)
             val fm = textPaint.fontMetrics
-            val baseline = h / 2f - (fm.ascent + fm.descent) / 2f
+            val baseline = h / 2f - (fm.ascent + fm.descent) * 0.5f
             canvas.drawText(text, dotX + 11f * density * scale, baseline, textPaint)
         }
     }

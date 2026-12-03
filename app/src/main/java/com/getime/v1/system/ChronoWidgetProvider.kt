@@ -16,6 +16,9 @@ import com.getime.v1.model.RunState
 import com.getime.v1.model.TimeFormatter
 import com.getime.v1.ui.MainActivity
 
+/**
+ * Minimal pill widget (BUG-24 fix: handles PRESTART countdown & Timer Overtime direction flip immediately).
+ */
 class ChronoWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
@@ -42,29 +45,32 @@ class ChronoWidgetProvider : AppWidgetProvider() {
             val snap = app.engine.snapshot()
             val rv = RemoteViews(context.packageName, R.layout.widget_chrono)
 
-            val isRunning = snap.state == RunState.RUNNING
+            val isActive = snap.state == RunState.RUNNING || snap.state == RunState.PRESTART
             val isPaused = snap.state == RunState.PAUSED
-            val isCountDown = (snap.mode == AppMode.TIMER && !snap.isOvertime) || snap.mode == AppMode.INTERVAL
+            val isCountDown = snap.state == RunState.PRESTART ||
+                (snap.mode == AppMode.TIMER && !snap.isOvertime) ||
+                snap.mode == AppMode.INTERVAL
 
             rv.setImageViewResource(
                 R.id.widget_dot,
-                if (isRunning) R.drawable.ic_widget_dot_active else R.drawable.ic_widget_dot_idle
+                if (isActive) R.drawable.ic_widget_dot_active else R.drawable.ic_widget_dot_idle
             )
 
-            val modeLabel = when (snap.mode) {
-                AppMode.STOPWATCH -> if (snap.laps.isNotEmpty()) "GETIME · L${snap.laps.size}" else "GETIME V1"
-                AppMode.TIMER -> if (snap.isOvertime) "TIMER · OVER" else "TIMER"
-                AppMode.INTERVAL -> "${snap.intervalPhase.label} #${snap.intervalCurrentSet}"
+            val modeLabel = when {
+                snap.state == RunState.PRESTART -> "READY"
+                snap.mode == AppMode.STOPWATCH -> if (snap.laps.isNotEmpty()) "GETIME · L${snap.laps.size}" else "GETIME V1"
+                snap.mode == AppMode.TIMER -> if (snap.isOvertime) "TIMER · OVER" else "TIMER"
+                else -> "${snap.intervalPhase.label} #${snap.intervalCurrentSet}"
             }
             rv.setTextViewText(R.id.widget_mode_label, modeLabel)
 
-            if (isRunning) {
+            if (isActive) {
                 rv.setViewVisibility(R.id.widget_chronometer, View.VISIBLE)
                 rv.setViewVisibility(R.id.widget_static_time, View.GONE)
                 rv.setChronometerCountDown(R.id.widget_chronometer, isCountDown)
                 rv.setChronometer(
                     R.id.widget_chronometer,
-                    app.engine.computeWidgetChronometerBaseMillis(),
+                    app.engine.computeZeroElapsedRealtimeMillis(),
                     null,
                     true
                 )
@@ -81,14 +87,14 @@ class ChronoWidgetProvider : AppWidgetProvider() {
             rv.setTextViewText(
                 R.id.widget_btn_toggle,
                 when {
-                    isRunning -> "STOP"
+                    isActive -> "STOP"
                     isPaused -> "GO"
                     else -> "START"
                 }
             )
             rv.setTextColor(R.id.widget_btn_toggle, settings.activeAccentColor)
 
-            if (isRunning && snap.mode == AppMode.STOPWATCH) {
+            if (snap.state == RunState.RUNNING && snap.mode == AppMode.STOPWATCH) {
                 rv.setViewVisibility(R.id.widget_btn_lap, View.VISIBLE)
                 rv.setTextViewText(R.id.widget_btn_lap, "LAP")
                 rv.setOnClickPendingIntent(

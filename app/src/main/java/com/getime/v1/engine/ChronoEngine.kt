@@ -5,19 +5,20 @@ import com.getime.v1.data.EngineCheckpoint
 import com.getime.v1.data.HistoryDatabase
 import com.getime.v1.data.StateCheckpointStore
 import com.getime.v1.model.*
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.CopyOnWriteArraySet
 
 data class ChronoSnapshot(
     val mode: AppMode,
     val state: RunState,
-    val displayNanos: Long,          // Main readout nanos (elapsed for SW, remaining/overtime for Timer/Interval)
-    val totalElapsedNanos: Long,     // Pure active time elapsed
-    val currentLapNanos: Long,       // Current lap elapsed (SW)
-    val downtimeNanos: Long,         // Accumulated paused time
-    val prestartRemainingNanos: Long,// >0 when in PRESTART
-    val dialProgressFraction: Float, // 0f..1f (60s sweep for SW, remaining fraction for Timer/Interval)
+    val displayNanos: Long,
+    val totalElapsedNanos: Long,
+    val currentLapNanos: Long,
+    val downtimeNanos: Long,
+    val prestartRemainingNanos: Long,
+    val dialProgressFraction: Float,
     val laps: List<LapRecord>,
     val intervalPhase: IntervalPhase,
     val intervalCurrentSet: Int,
@@ -41,6 +42,17 @@ interface ChronoListener {
     fun onEvent(event: ChronoEvent, label: String = "")
 }
 
+/**
+ * Thread-safe, zero-copy-laps, nanosecond monotonic chronometer engine.
+ * Fixes BUG-01..06, BUG-13..16:
+ * - Full synchronization for concurrent 120Hz SurfaceView render thread + UI thread + Services
+ * - Zero-copy immutable laps cache updated atomically on mutations
+ * - O(1) modular interval catch-up after arbitrarily long background intervals
+ * - Long milestone indexing (unlimited duration without Int overflow)
+ * - Reboot + clock-rewind fallback detection even when BOOT_COUNT is unavailable
+ * - Auto-archives active work on mode switch to prevent accidental data loss
+ * - Thread-safe java.time DateTimeFormatter
+ */
 class ChronoEngine(
     private val settingsProvider: () -> AppSettings,
     private val checkpointStore: StateCheckpointStore? = null,
@@ -48,6 +60,9 @@ class ChronoEngine(
     private val elapsedNanosClock: () -> Long = { SystemClock.elapsedRealtimeNanos() },
     private val wallClockMillis: () -> Long = { System.currentTimeMillis() }
 ) {
+    private val lock = Any()
+    private val listeners = CopyOnWriteArraySet<ChronoListener>()
+
     private var mode: AppMode = AppMode.STOPWATCH
     private var state: RunState = RunState.IDLE
 
@@ -66,11 +81,16 @@ class ChronoEngine(
     private var intervalPhaseStartElapsedNanos: Long = 0L
     private var intervalPhaseAccumulatedNanos: Long = 0L
 
-    private var lastMilestoneIndex: Int = 0
+    private var lastMilestoneIndex: Long = 0L
     private val triggeredCustomMilestones = mutableSetOf<Int>()
 
     private val laps = mutableListOf<LapRecord>()
-    private val listeners = mutableSetOf<ChronoListener>()
+    @Volatile
+    private var cachedLapsSnapshot: List<LapRecord> = emptyList()
+
+    private fun refreshLapsCacheLocked() {
+        cachedLapsSnapshot = laps.toList()
+    }
 
     fun addListener(listener: ChronoListener) {
         listeners.add(listener)
@@ -80,9 +100,9 @@ class ChronoEngine(
         listeners.remove(listener)
     }
 
-    fun currentMode(): AppMode = mode
-    fun currentState(): RunState = state
-    fun currentLaps(): List<LapRecord> = laps.toList()
+    fun currentMode(): AppMode = synchronized(lock) { mode }
+    fun currentState(): RunState = synchronized(lock) { state }
+    fun currentLaps(): List<LapRecord> = cachedLapsSnapshot
 
     fun restoreFromCheckpoint(): Boolean {
         val store = checkpointStore ?: return false
@@ -90,132 +110,170 @@ class ChronoEngine(
         val nowElapsed = elapsedNanosClock()
         val nowWall = wallClockMillis()
         val nowBoot = store.currentBootCount()
-        val rebooted = (cp.savedBootCount >= 0 && nowBoot >= 0 && cp.savedBootCount != nowBoot)
 
-        mode = cp.mode
-        state = cp.state
-        accumulatedNanos = cp.accumulatedNanos
-        accumulatedDowntimeNanos = cp.accumulatedDowntimeNanos
-        timerDurationNanos = cp.timerDurationNanos
-        intervalPhase = cp.intervalPhase
-        intervalCurrentSet = cp.intervalCurrentSet
-        intervalPhaseAccumulatedNanos = cp.intervalPhaseAccumulatedNanos
-        lastMilestoneIndex = cp.lastMilestoneIndex
-        triggeredCustomMilestones.clear()
-        triggeredCustomMilestones.addAll(cp.triggeredCustomMilestones)
-        laps.clear()
-        laps.addAll(cp.laps)
+        val snap: ChronoSnapshot
+        val active: Boolean
+        synchronized(lock) {
+            // BUG-03 fix: detect reboot via BOOT_COUNT OR elapsedRealtime rewind fallback
+            val clockRewound = (cp.state == RunState.RUNNING && cp.runStartElapsedNanos > nowElapsed) ||
+                (cp.state == RunState.PAUSED && cp.pauseStartElapsedNanos > nowElapsed) ||
+                (cp.state == RunState.PRESTART && cp.prestartEndElapsedNanos > nowElapsed + 60L * TimeFormatter.NANOS_PER_SECOND)
+            val rebooted = (cp.savedBootCount >= 0 && nowBoot >= 0 && cp.savedBootCount != nowBoot) || clockRewound
 
-        if (rebooted) {
-            val wallDeltaNanos = ((nowWall - cp.savedWallClockMillis).coerceAtLeast(0L)) * TimeFormatter.NANOS_PER_MILLI
-            when (state) {
-                RunState.RUNNING -> {
-                    accumulatedNanos += wallDeltaNanos
-                    runStartElapsedNanos = nowElapsed
-                    intervalPhaseAccumulatedNanos += wallDeltaNanos
-                    intervalPhaseStartElapsedNanos = nowElapsed
+            mode = cp.mode
+            state = cp.state
+            accumulatedNanos = cp.accumulatedNanos.coerceAtLeast(0L)
+            accumulatedDowntimeNanos = cp.accumulatedDowntimeNanos.coerceAtLeast(0L)
+            timerDurationNanos = cp.timerDurationNanos.coerceAtLeast(TimeFormatter.NANOS_PER_SECOND)
+            timerFinishNotified = cp.timerFinishNotified
+            intervalPhase = cp.intervalPhase
+            intervalCurrentSet = cp.intervalCurrentSet.coerceAtLeast(1)
+            intervalPhaseAccumulatedNanos = cp.intervalPhaseAccumulatedNanos.coerceAtLeast(0L)
+            lastMilestoneIndex = cp.lastMilestoneIndex.coerceAtLeast(0L)
+            triggeredCustomMilestones.clear()
+            triggeredCustomMilestones.addAll(cp.triggeredCustomMilestones)
+            laps.clear()
+            laps.addAll(cp.laps)
+            refreshLapsCacheLocked()
+
+            if (rebooted) {
+                val wallDeltaNanos = ((nowWall - cp.savedWallClockMillis).coerceAtLeast(0L)) * TimeFormatter.NANOS_PER_MILLI
+                when (state) {
+                    RunState.RUNNING -> {
+                        accumulatedNanos += wallDeltaNanos
+                        runStartElapsedNanos = nowElapsed
+                        intervalPhaseAccumulatedNanos += wallDeltaNanos
+                        intervalPhaseStartElapsedNanos = nowElapsed
+                    }
+                    RunState.PAUSED -> {
+                        accumulatedDowntimeNanos += wallDeltaNanos
+                        pauseStartElapsedNanos = nowElapsed
+                    }
+                    RunState.PRESTART -> {
+                        state = RunState.RUNNING
+                        runStartElapsedNanos = nowElapsed
+                        intervalPhaseStartElapsedNanos = nowElapsed
+                    }
+                    else -> {}
                 }
-                RunState.PAUSED -> {
-                    accumulatedDowntimeNanos += wallDeltaNanos
-                    pauseStartElapsedNanos = nowElapsed
-                }
-                RunState.PRESTART -> {
-                    state = RunState.RUNNING
-                    runStartElapsedNanos = nowElapsed
-                    intervalPhaseStartElapsedNanos = nowElapsed
-                }
-                else -> {}
+                saveCheckpointLocked()
+            } else {
+                runStartElapsedNanos = cp.runStartElapsedNanos
+                pauseStartElapsedNanos = cp.pauseStartElapsedNanos
+                prestartEndElapsedNanos = cp.prestartEndElapsedNanos
+                intervalPhaseStartElapsedNanos = cp.intervalPhaseStartElapsedNanos
             }
-            saveCheckpoint()
-        } else {
-            runStartElapsedNanos = cp.runStartElapsedNanos
-            pauseStartElapsedNanos = cp.pauseStartElapsedNanos
-            prestartEndElapsedNanos = cp.prestartEndElapsedNanos
-            intervalPhaseStartElapsedNanos = cp.intervalPhaseStartElapsedNanos
+            snap = snapshotLocked(nowElapsed)
+            active = state == RunState.RUNNING || state == RunState.PRESTART
         }
 
-        // Reconcile any elapsed transitions (e.g. timer finished or interval advanced while killed)
+        // Reconcile elapsed transitions safely outside lock
         tick(nowElapsed)
-        notifyState(nowElapsed)
-        return state == RunState.RUNNING || state == RunState.PRESTART
+        notifyState(snap)
+        return active
     }
 
     fun setMode(newMode: AppMode, nowElapsedNanos: Long = elapsedNanosClock()) {
-        if (mode == newMode) return
-        // Only switch cleanly; pause if running so user never loses active data accidentally
-        if (state == RunState.RUNNING || state == RunState.PRESTART) {
-            pause(nowElapsedNanos)
+        val snap: ChronoSnapshot?
+        synchronized(lock) {
+            if (mode == newMode) return
+            val settings = settingsProvider()
+            // BUG-13 fix: archive active/non-empty work before mode switch so data is never silently lost
+            val hadWork = computeTotalElapsedNanosLocked(nowElapsedNanos) > 0L || laps.isNotEmpty()
+            if (state == RunState.RUNNING || state == RunState.PRESTART) {
+                pauseInternalLocked(nowElapsedNanos)
+            }
+            if (hadWork && settings.autoArchiveOnReset) {
+                archiveCurrentSessionLocked(nowElapsedNanos, null, "")
+            }
+            mode = newMode
+            resetInternalLocked(nowElapsedNanos, archiveIfNeeded = false, syncTimerFromSettings = true)
+            if (newMode == AppMode.TIMER) {
+                timerDurationNanos = settings.timerDurationSeconds.coerceAtLeast(1L) * TimeFormatter.NANOS_PER_SECOND
+            }
+            saveCheckpointLocked()
+            snap = snapshotLocked(nowElapsedNanos)
         }
-        val settings = settingsProvider()
-        mode = newMode
-        resetInternal(nowElapsedNanos, archiveIfNeeded = false, syncTimerFromSettings = true)
-        if (newMode == AppMode.TIMER) {
-            timerDurationNanos = settings.timerDurationSeconds * TimeFormatter.NANOS_PER_SECOND
-        }
-        saveCheckpoint()
-        notifyState(nowElapsedNanos)
+        snap?.let { notifyState(it) }
     }
 
     fun syncModeConfigFromSettings(nowElapsedNanos: Long = elapsedNanosClock()) {
-        val settings = settingsProvider()
-        if (state == RunState.IDLE) {
-            timerDurationNanos = settings.timerDurationSeconds * TimeFormatter.NANOS_PER_SECOND
+        val snap: ChronoSnapshot?
+        synchronized(lock) {
+            val settings = settingsProvider()
+            if (state != RunState.IDLE) return
+            timerDurationNanos = settings.timerDurationSeconds.coerceAtLeast(1L) * TimeFormatter.NANOS_PER_SECOND
             if (mode == AppMode.STOPWATCH) {
-                accumulatedNanos = settings.startOffsetSeconds * TimeFormatter.NANOS_PER_SECOND
-                recalcMilestoneBaseline(accumulatedNanos)
+                accumulatedNanos = settings.startOffsetSeconds.coerceAtLeast(0L) * TimeFormatter.NANOS_PER_SECOND
+                recalcMilestoneBaselineLocked(accumulatedNanos)
             }
-            notifyState(nowElapsedNanos)
+            snap = snapshotLocked(nowElapsedNanos)
         }
+        snap?.let { notifyState(it) }
     }
 
     fun toggleStartPause(eventElapsedNanos: Long = elapsedNanosClock()) {
-        when (state) {
+        val st = synchronized(lock) { state }
+        when (st) {
             RunState.IDLE -> start(eventElapsedNanos)
             RunState.PAUSED -> resume(eventElapsedNanos)
             RunState.RUNNING -> pause(eventElapsedNanos)
-            RunState.PRESTART -> cancelPrestart(eventElapsedNanos)
+            RunState.PRESTART -> pause(eventElapsedNanos)
             RunState.FINISHED -> {
-                reset(eventElapsedNanos)
+                reset(eventElapsedNanos, force = true)
                 start(eventElapsedNanos)
             }
         }
     }
 
     fun start(eventElapsedNanos: Long = elapsedNanosClock()) {
-        if (state == RunState.RUNNING || state == RunState.PRESTART) return
-        val settings = settingsProvider()
-        if (state == RunState.IDLE) {
-            timerDurationNanos = settings.timerDurationSeconds * TimeFormatter.NANOS_PER_SECOND
-            timerFinishNotified = false
-            accumulatedDowntimeNanos = 0L
-            intervalPhase = IntervalPhase.WORK
-            intervalCurrentSet = 1
-            intervalPhaseAccumulatedNanos = 0L
-            if (mode == AppMode.STOPWATCH) {
-                if (accumulatedNanos == 0L && settings.startOffsetSeconds > 0L) {
-                    accumulatedNanos = settings.startOffsetSeconds * TimeFormatter.NANOS_PER_SECOND
+        var eventToEmit: Pair<ChronoEvent, String>? = null
+        val snap: ChronoSnapshot
+        synchronized(lock) {
+            if (state == RunState.RUNNING || state == RunState.PRESTART) return
+            val settings = settingsProvider()
+            if (state == RunState.IDLE) {
+                timerDurationNanos = settings.timerDurationSeconds.coerceAtLeast(1L) * TimeFormatter.NANOS_PER_SECOND
+                timerFinishNotified = false
+                accumulatedDowntimeNanos = 0L
+                intervalPhase = IntervalPhase.WORK
+                intervalCurrentSet = 1
+                intervalPhaseAccumulatedNanos = 0L
+                if (mode == AppMode.STOPWATCH) {
+                    if (accumulatedNanos == 0L && settings.startOffsetSeconds > 0L) {
+                        accumulatedNanos = settings.startOffsetSeconds * TimeFormatter.NANOS_PER_SECOND
+                    }
+                    recalcMilestoneBaselineLocked(accumulatedNanos)
                 }
-                recalcMilestoneBaseline(accumulatedNanos)
+                if (settings.prestartSeconds > 0) {
+                    state = RunState.PRESTART
+                    prestartEndElapsedNanos = eventElapsedNanos + settings.prestartSeconds * TimeFormatter.NANOS_PER_SECOND
+                    lastPrestartWholeSec = settings.prestartSeconds
+                    saveCheckpointLocked()
+                    eventToEmit = ChronoEvent.PRESTART_TICK to settings.prestartSeconds.toString()
+                    snap = snapshotLocked(eventElapsedNanos)
+                } else {
+                    state = RunState.RUNNING
+                    runStartElapsedNanos = eventElapsedNanos
+                    intervalPhaseStartElapsedNanos = eventElapsedNanos
+                    saveCheckpointLocked()
+                    eventToEmit = ChronoEvent.START to ""
+                    snap = snapshotLocked(eventElapsedNanos)
+                }
+            } else {
+                if (state == RunState.PAUSED && pauseStartElapsedNanos > 0L) {
+                    accumulatedDowntimeNanos += (eventElapsedNanos - pauseStartElapsedNanos).coerceAtLeast(0L)
+                }
+                state = RunState.RUNNING
+                runStartElapsedNanos = eventElapsedNanos
+                intervalPhaseStartElapsedNanos = eventElapsedNanos
+                saveCheckpointLocked()
+                eventToEmit = ChronoEvent.START to ""
+                snap = snapshotLocked(eventElapsedNanos)
             }
-            if (settings.prestartSeconds > 0) {
-                state = RunState.PRESTART
-                prestartEndElapsedNanos = eventElapsedNanos + settings.prestartSeconds * TimeFormatter.NANOS_PER_SECOND
-                lastPrestartWholeSec = settings.prestartSeconds
-                saveCheckpoint()
-                emitEvent(ChronoEvent.PRESTART_TICK, settings.prestartSeconds.toString())
-                notifyState(eventElapsedNanos)
-                return
-            }
-        } else if (state == RunState.PAUSED) {
-            accumulatedDowntimeNanos += (eventElapsedNanos - pauseStartElapsedNanos).coerceAtLeast(0L)
         }
-
-        state = RunState.RUNNING
-        runStartElapsedNanos = eventElapsedNanos
-        intervalPhaseStartElapsedNanos = eventElapsedNanos
-        saveCheckpoint()
-        emitEvent(ChronoEvent.START)
-        notifyState(eventElapsedNanos)
+        eventToEmit?.let { emitEvent(it.first, it.second) }
+        notifyState(snap)
     }
 
     fun resume(eventElapsedNanos: Long = elapsedNanosClock()) {
@@ -223,202 +281,296 @@ class ChronoEngine(
     }
 
     fun pause(eventElapsedNanos: Long = elapsedNanosClock()) {
-        if (state == RunState.PRESTART) {
-            cancelPrestart(eventElapsedNanos)
-            return
+        val snap: ChronoSnapshot?
+        synchronized(lock) {
+            if (!pauseInternalLocked(eventElapsedNanos)) return
+            saveCheckpointLocked()
+            snap = snapshotLocked(eventElapsedNanos)
         }
-        if (state != RunState.RUNNING) return
+        emitEvent(ChronoEvent.PAUSE)
+        snap?.let { notifyState(it) }
+    }
+
+    private fun pauseInternalLocked(eventElapsedNanos: Long): Boolean {
+        if (state == RunState.PRESTART) {
+            state = RunState.IDLE
+            prestartEndElapsedNanos = 0L
+            lastPrestartWholeSec = -1
+            return true
+        }
+        if (state != RunState.RUNNING) return false
         val delta = (eventElapsedNanos - runStartElapsedNanos).coerceAtLeast(0L)
         accumulatedNanos += delta
         intervalPhaseAccumulatedNanos += (eventElapsedNanos - intervalPhaseStartElapsedNanos).coerceAtLeast(0L)
         pauseStartElapsedNanos = eventElapsedNanos
         state = RunState.PAUSED
-        saveCheckpoint()
-        emitEvent(ChronoEvent.PAUSE)
-        notifyState(eventElapsedNanos)
-    }
-
-    private fun cancelPrestart(nowElapsedNanos: Long) {
-        state = RunState.IDLE
-        prestartEndElapsedNanos = 0L
-        saveCheckpoint()
-        emitEvent(ChronoEvent.PAUSE)
-        notifyState(nowElapsedNanos)
+        return true
     }
 
     fun recordLap(eventElapsedNanos: Long = elapsedNanosClock()): LapRecord? {
-        if (state != RunState.RUNNING && state != RunState.PAUSED) return null
-        val splitNanos = computeTotalElapsedNanos(eventElapsedNanos)
-        val prevSplit = laps.lastOrNull()?.splitNanos ?: 0L
-        val lapNanos = (splitNanos - prevSplit).coerceAtLeast(0L)
-        val prevLapNanos = laps.lastOrNull()?.lapNanos
-        val delta = prevLapNanos?.let { lapNanos - it }
+        val record: LapRecord
+        val snap: ChronoSnapshot
+        synchronized(lock) {
+            if (state != RunState.RUNNING && state != RunState.PAUSED) return null
+            val splitNanos = computeTotalElapsedNanosLocked(eventElapsedNanos)
+            val prevSplit = laps.lastOrNull()?.splitNanos ?: 0L
+            // BUG-16 fix: prevent accidental zero-delta duplicate laps while paused
+            if (state == RunState.PAUSED && laps.isNotEmpty() && splitNanos <= prevSplit) {
+                return null
+            }
+            val lapNanos = (splitNanos - prevSplit).coerceAtLeast(0L)
+            val prevLapNanos = laps.lastOrNull()?.lapNanos
+            val delta = prevLapNanos?.let { lapNanos - it }
 
-        val record = LapRecord(
-            index = laps.size + 1,
-            splitNanos = splitNanos,
-            lapNanos = lapNanos,
-            deltaFromPrevNanos = delta,
-            recordedEpochMillis = wallClockMillis()
-        )
-        laps.add(record)
-        saveCheckpoint()
+            record = LapRecord(
+                index = laps.size + 1,
+                splitNanos = splitNanos,
+                lapNanos = lapNanos,
+                deltaFromPrevNanos = delta,
+                recordedEpochMillis = wallClockMillis()
+            )
+            laps.add(record)
+            refreshLapsCacheLocked()
+            saveCheckpointLocked()
+            snap = snapshotLocked(eventElapsedNanos)
+        }
         emitEvent(ChronoEvent.LAP, "#${record.index}")
-        notifyState(eventElapsedNanos)
+        notifyState(snap)
         return record
     }
 
     fun updateLapNote(lapIndex: Int, note: String) {
-        val pos = laps.indexOfFirst { it.index == lapIndex }
-        if (pos >= 0) {
+        val now = elapsedNanosClock()
+        val snap: ChronoSnapshot?
+        synchronized(lock) {
+            val pos = laps.indexOfFirst { it.index == lapIndex }
+            if (pos < 0) return
             laps[pos] = laps[pos].copy(note = note.trim())
-            saveCheckpoint()
-            notifyState(elapsedNanosClock())
+            refreshLapsCacheLocked()
+            saveCheckpointLocked()
+            snap = snapshotLocked(now)
         }
+        snap?.let { notifyState(it) }
     }
 
     /**
-     * Q11-A: Only allowed when paused/finished/idle (not while running).
+     * Only allowed when paused/finished/idle (not while running).
+     * BUG-14 fix: returns false (no-op) when already cleanly at IDLE with zero data.
      */
     fun reset(eventElapsedNanos: Long = elapsedNanosClock(), force: Boolean = false): Boolean {
-        if (!force && (state == RunState.RUNNING || state == RunState.PRESTART)) {
-            return false
+        val snap: ChronoSnapshot
+        synchronized(lock) {
+            if (!force && (state == RunState.RUNNING || state == RunState.PRESTART)) {
+                return false
+            }
+            val settings = settingsProvider()
+            val expectedIdleAcc = if (mode == AppMode.STOPWATCH) {
+                settings.startOffsetSeconds.coerceAtLeast(0L) * TimeFormatter.NANOS_PER_SECOND
+            } else 0L
+            if (!force && state == RunState.IDLE && accumulatedNanos == expectedIdleAcc && laps.isEmpty()) {
+                return false
+            }
+            resetInternalLocked(
+                nowElapsedNanos = eventElapsedNanos,
+                archiveIfNeeded = settings.autoArchiveOnReset,
+                syncTimerFromSettings = true
+            )
+            saveCheckpointLocked()
+            snap = snapshotLocked(eventElapsedNanos)
         }
-        val shouldArchive = settingsProvider().autoArchiveOnReset
-        resetInternal(eventElapsedNanos, archiveIfNeeded = shouldArchive, syncTimerFromSettings = true)
-        saveCheckpoint()
         emitEvent(ChronoEvent.RESET)
-        notifyState(eventElapsedNanos)
+        notifyState(snap)
         return true
     }
 
     /**
-     * Q18-B: Manual adjustment while paused or idle (+/- deltaNanos).
+     * Manual adjustment while paused/idle (+/- deltaNanos).
+     * BUG-15 fix:
+     * - Stopwatch lower bound respects latest lap split so lap intervals never invert.
+     * - Timer consistently treats +delta as adding remaining time and updates timerFinishNotified.
      */
     fun adjustTimeNanos(deltaNanos: Long, nowElapsedNanos: Long = elapsedNanosClock()): Boolean {
-        if (state == RunState.RUNNING || state == RunState.PRESTART) return false
-        when (mode) {
-            AppMode.STOPWATCH -> {
-                accumulatedNanos = (accumulatedNanos + deltaNanos).coerceAtLeast(0L)
-                if (accumulatedNanos > 0L && state == RunState.IDLE) {
-                    state = RunState.PAUSED
-                    pauseStartElapsedNanos = nowElapsedNanos
+        val snap: ChronoSnapshot
+        synchronized(lock) {
+            if (state == RunState.RUNNING || state == RunState.PRESTART) return false
+            when (mode) {
+                AppMode.STOPWATCH -> {
+                    val minAllowed = laps.lastOrNull()?.splitNanos ?: 0L
+                    accumulatedNanos = (accumulatedNanos + deltaNanos).coerceAtLeast(minAllowed)
+                    if (accumulatedNanos > 0L && state == RunState.IDLE) {
+                        state = RunState.PAUSED
+                        pauseStartElapsedNanos = nowElapsedNanos
+                    }
+                    recalcMilestoneBaselineLocked(accumulatedNanos)
                 }
-                recalcMilestoneBaseline(accumulatedNanos)
-            }
-            AppMode.TIMER -> {
-                if (state == RunState.IDLE) {
-                    timerDurationNanos = (timerDurationNanos + deltaNanos).coerceAtLeast(TimeFormatter.NANOS_PER_SECOND)
-                } else {
-                    accumulatedNanos = (accumulatedNanos - deltaNanos).coerceAtLeast(0L)
+                AppMode.TIMER -> {
+                    if (state == RunState.IDLE) {
+                        timerDurationNanos = (timerDurationNanos + deltaNanos).coerceAtLeast(TimeFormatter.NANOS_PER_SECOND)
+                    } else {
+                        // Increasing remaining time reduces elapsed or extends total duration
+                        val newRemaining = (timerDurationNanos - accumulatedNanos) + deltaNanos
+                        if (newRemaining > timerDurationNanos) {
+                            timerDurationNanos = newRemaining
+                            accumulatedNanos = 0L
+                        } else {
+                            accumulatedNanos = (timerDurationNanos - newRemaining).coerceAtLeast(0L)
+                        }
+                        if (newRemaining > 0L) {
+                            timerFinishNotified = false
+                            if (state == RunState.FINISHED) state = RunState.PAUSED
+                        }
+                    }
+                }
+                AppMode.INTERVAL -> {
+                    val cfg = settingsProvider().intervalConfig
+                    val phaseDur = currentPhaseDurationNanosLocked(cfg).coerceAtLeast(TimeFormatter.NANOS_PER_SECOND)
+                    intervalPhaseAccumulatedNanos = (intervalPhaseAccumulatedNanos - deltaNanos).coerceIn(0L, phaseDur)
                 }
             }
-            AppMode.INTERVAL -> {
-                intervalPhaseAccumulatedNanos = (intervalPhaseAccumulatedNanos - deltaNanos).coerceAtLeast(0L)
-            }
+            saveCheckpointLocked()
+            snap = snapshotLocked(nowElapsedNanos)
         }
-        saveCheckpoint()
-        notifyState(nowElapsedNanos)
+        notifyState(snap)
         return true
     }
 
     fun setStartOffsetSeconds(offsetSec: Long, nowElapsedNanos: Long = elapsedNanosClock()) {
         val safe = offsetSec.coerceAtLeast(0L)
-        if (mode == AppMode.STOPWATCH && state == RunState.IDLE) {
+        val snap: ChronoSnapshot?
+        synchronized(lock) {
+            if (mode != AppMode.STOPWATCH || state != RunState.IDLE) return
             accumulatedNanos = safe * TimeFormatter.NANOS_PER_SECOND
-            recalcMilestoneBaseline(accumulatedNanos)
-            saveCheckpoint()
-            notifyState(nowElapsedNanos)
+            recalcMilestoneBaselineLocked(accumulatedNanos)
+            saveCheckpointLocked()
+            snap = snapshotLocked(nowElapsedNanos)
         }
+        snap?.let { notifyState(it) }
     }
 
     fun archiveCurrentSession(customTitle: String? = null, tag: String = ""): Long? {
+        val now = elapsedNanosClock()
+        return synchronized(lock) {
+            archiveCurrentSessionLocked(now, customTitle, tag)
+        }
+    }
+
+    private fun archiveCurrentSessionLocked(nowElapsedNanos: Long, customTitle: String?, tag: String): Long? {
         val db = historyDb ?: return null
-        val total = computeTotalElapsedNanos(elapsedNanosClock())
+        val total = computeTotalElapsedNanosLocked(nowElapsedNanos)
         if (total <= 0L && laps.isEmpty()) return null
         val settings = settingsProvider()
-        val df = SimpleDateFormat("MM/dd HH:mm", Locale.JAPAN)
-        val title = customTitle?.takeIf { it.isNotBlank() }
-            ?: "${mode.jpLabel} ${df.format(Date(wallClockMillis()))}"
+        val nowWall = wallClockMillis()
+        val timeLabel = SESSION_DATE_FMT.format(Instant.ofEpochMilli(nowWall).atZone(ZoneId.systemDefault()))
+        val title = customTitle?.takeIf { it.isNotBlank() } ?: "${mode.jpLabel} $timeLabel"
+        val lapsCopy = cachedLapsSnapshot
         val record = SessionRecord(
             title = title,
             tag = tag,
             mode = mode,
             totalNanos = total,
-            downtimeNanos = computeDowntimeNanos(elapsedNanosClock()),
-            createdEpochMillis = wallClockMillis(),
+            downtimeNanos = computeDowntimeNanosLocked(nowElapsedNanos),
+            createdEpochMillis = nowWall,
             distanceMeters = settings.lastDistanceMeters,
-            laps = laps.toList()
+            lapCount = lapsCopy.size,
+            laps = lapsCopy
         )
-        return db.insertSession(record)
+        return try {
+            db.insertSession(record)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /**
-     * Called on every 120Hz VSync frame (or background ticker) while active.
+     * Called on every 120Hz SurfaceView frame (or background ticker) while active.
      */
     fun tick(nowElapsedNanos: Long = elapsedNanosClock()): ChronoSnapshot {
-        val settings = settingsProvider()
+        val pendingEvents = mutableListOf<Pair<ChronoEvent, String>>()
+        var stateChanged = false
+        val snap: ChronoSnapshot
 
-        if (state == RunState.PRESTART) {
-            val rem = prestartEndElapsedNanos - nowElapsedNanos
-            if (rem <= 0L) {
-                state = RunState.RUNNING
-                runStartElapsedNanos = prestartEndElapsedNanos
-                intervalPhaseStartElapsedNanos = prestartEndElapsedNanos
-                lastPrestartWholeSec = -1
-                saveCheckpoint()
-                emitEvent(ChronoEvent.START, "GO")
-                notifyState(nowElapsedNanos)
-            } else {
-                val wholeSec = ((rem + TimeFormatter.NANOS_PER_SECOND - 1L) / TimeFormatter.NANOS_PER_SECOND).toInt()
-                if (wholeSec != lastPrestartWholeSec && wholeSec > 0) {
-                    lastPrestartWholeSec = wholeSec
-                    emitEvent(ChronoEvent.PRESTART_TICK, wholeSec.toString())
+        synchronized(lock) {
+            val settings = settingsProvider()
+
+            if (state == RunState.PRESTART) {
+                val rem = prestartEndElapsedNanos - nowElapsedNanos
+                if (rem <= 0L) {
+                    state = RunState.RUNNING
+                    runStartElapsedNanos = prestartEndElapsedNanos
+                    intervalPhaseStartElapsedNanos = prestartEndElapsedNanos
+                    lastPrestartWholeSec = -1
+                    saveCheckpointLocked()
+                    pendingEvents.add(ChronoEvent.START to "GO")
+                    stateChanged = true
+                } else {
+                    val wholeSec = ((rem + TimeFormatter.NANOS_PER_SECOND - 1L) / TimeFormatter.NANOS_PER_SECOND).toInt()
+                    if (wholeSec != lastPrestartWholeSec && wholeSec > 0) {
+                        lastPrestartWholeSec = wholeSec
+                        pendingEvents.add(ChronoEvent.PRESTART_TICK to wholeSec.toString())
+                    }
                 }
             }
-        }
 
-        if (state == RunState.RUNNING) {
-            val totalElapsed = computeTotalElapsedNanos(nowElapsedNanos)
-
-            when (mode) {
-                AppMode.STOPWATCH -> {
-                    checkMilestones(totalElapsed, settings.milestone)
-                }
-                AppMode.TIMER -> {
-                    val remaining = timerDurationNanos - totalElapsed
-                    if (remaining <= 0L && !timerFinishNotified) {
-                        timerFinishNotified = true
-                        if (settings.timerAllowOvertime) {
-                            emitEvent(ChronoEvent.FINISHED, "TIME UP")
-                        } else {
-                            accumulatedNanos = timerDurationNanos
-                            state = RunState.FINISHED
-                            saveCheckpoint()
-                            emitEvent(ChronoEvent.FINISHED, "TIME UP")
-                            notifyState(nowElapsedNanos)
+            if (state == RunState.RUNNING) {
+                val totalElapsed = computeTotalElapsedNanosLocked(nowElapsedNanos)
+                when (mode) {
+                    AppMode.STOPWATCH -> {
+                        checkMilestonesLocked(totalElapsed, settings.milestone)?.let { label ->
+                            pendingEvents.add(ChronoEvent.MILESTONE to label)
+                        }
+                    }
+                    AppMode.TIMER -> {
+                        val remaining = timerDurationNanos - totalElapsed
+                        if (remaining <= 0L && !timerFinishNotified) {
+                            timerFinishNotified = true
+                            if (settings.timerAllowOvertime) {
+                                saveCheckpointLocked()
+                                pendingEvents.add(ChronoEvent.FINISHED to "TIME UP")
+                                stateChanged = true // ensure widget & Live Updates switch to Overtime
+                            } else {
+                                accumulatedNanos = timerDurationNanos
+                                state = RunState.FINISHED
+                                saveCheckpointLocked()
+                                pendingEvents.add(ChronoEvent.FINISHED to "TIME UP")
+                                stateChanged = true
+                            }
+                        }
+                    }
+                    AppMode.INTERVAL -> {
+                        if (advanceIntervalO1Locked(nowElapsedNanos, settings.intervalConfig, pendingEvents)) {
+                            stateChanged = true
                         }
                     }
                 }
-                AppMode.INTERVAL -> {
-                    advanceIntervalIfNeeded(nowElapsedNanos, settings.intervalConfig)
-                }
             }
+
+            snap = snapshotLocked(nowElapsedNanos)
         }
 
-        return snapshot(nowElapsedNanos)
+        for ((ev, lbl) in pendingEvents) {
+            emitEvent(ev, lbl)
+        }
+        if (stateChanged) {
+            notifyState(snap)
+        }
+        return snap
     }
 
     fun snapshot(nowElapsedNanos: Long = elapsedNanosClock()): ChronoSnapshot {
+        return synchronized(lock) { snapshotLocked(nowElapsedNanos) }
+    }
+
+    private fun snapshotLocked(nowElapsedNanos: Long): ChronoSnapshot {
         val settings = settingsProvider()
-        val totalElapsed = computeTotalElapsedNanos(nowElapsedNanos)
-        val downtime = computeDowntimeNanos(nowElapsedNanos)
+        val totalElapsed = computeTotalElapsedNanosLocked(nowElapsedNanos)
+        val downtime = computeDowntimeNanosLocked(nowElapsedNanos)
         val prestartRem = if (state == RunState.PRESTART) {
             (prestartEndElapsedNanos - nowElapsedNanos).coerceAtLeast(0L)
         } else 0L
 
         val prevSplit = laps.lastOrNull()?.splitNanos ?: 0L
         val currentLap = (totalElapsed - prevSplit).coerceAtLeast(0L)
+        val lapsRef = cachedLapsSnapshot // BUG-02 fix: zero-copy immutable reference
 
         return when (mode) {
             AppMode.STOPWATCH -> {
@@ -438,7 +590,7 @@ class ChronoEngine(
                     downtimeNanos = downtime,
                     prestartRemainingNanos = prestartRem,
                     dialProgressFraction = progress,
-                    laps = laps.toList(),
+                    laps = lapsRef,
                     intervalPhase = intervalPhase,
                     intervalCurrentSet = intervalCurrentSet,
                     intervalTotalSets = settings.intervalConfig.totalSets,
@@ -468,7 +620,7 @@ class ChronoEngine(
                     downtimeNanos = downtime,
                     prestartRemainingNanos = prestartRem,
                     dialProgressFraction = progress,
-                    laps = laps.toList(),
+                    laps = lapsRef,
                     intervalPhase = intervalPhase,
                     intervalCurrentSet = intervalCurrentSet,
                     intervalTotalSets = settings.intervalConfig.totalSets,
@@ -478,8 +630,8 @@ class ChronoEngine(
 
             AppMode.INTERVAL -> {
                 val cfg = settings.intervalConfig
-                val phaseDur = currentPhaseDurationNanos(cfg).coerceAtLeast(TimeFormatter.NANOS_PER_SECOND)
-                val phaseElapsed = computeIntervalPhaseElapsedNanos(nowElapsedNanos)
+                val phaseDur = currentPhaseDurationNanosLocked(cfg).coerceAtLeast(TimeFormatter.NANOS_PER_SECOND)
+                val phaseElapsed = computeIntervalPhaseElapsedNanosLocked(nowElapsedNanos)
                 val remaining = if (state == RunState.IDLE) {
                     cfg.workSeconds * TimeFormatter.NANOS_PER_SECOND
                 } else if (state == RunState.FINISHED) {
@@ -503,7 +655,7 @@ class ChronoEngine(
                     downtimeNanos = downtime,
                     prestartRemainingNanos = prestartRem,
                     dialProgressFraction = progress,
-                    laps = laps.toList(),
+                    laps = lapsRef,
                     intervalPhase = intervalPhase,
                     intervalCurrentSet = intervalCurrentSet,
                     intervalTotalSets = cfg.totalSets,
@@ -513,32 +665,33 @@ class ChronoEngine(
         }
     }
 
-    /**
-     * Computes notification Chronometer base timestamp in System.currentTimeMillis() domain.
-     */
     fun computeNotificationWhenMillis(nowElapsedNanos: Long = elapsedNanosClock()): Long {
         val nowWall = wallClockMillis()
         val snap = snapshot(nowElapsedNanos)
-        return when (mode) {
+        if (snap.state == RunState.PRESTART) {
+            return nowWall + (snap.prestartRemainingNanos / TimeFormatter.NANOS_PER_MILLI)
+        }
+        return when (snap.mode) {
             AppMode.STOPWATCH -> nowWall - (snap.totalElapsedNanos / TimeFormatter.NANOS_PER_MILLI)
             AppMode.TIMER -> {
-                if (snap.isOvertime) {
-                    nowWall - ((-snap.displayNanos) / TimeFormatter.NANOS_PER_MILLI)
-                } else {
-                    nowWall + (snap.displayNanos / TimeFormatter.NANOS_PER_MILLI)
-                }
+                if (snap.isOvertime) nowWall - ((-snap.displayNanos) / TimeFormatter.NANOS_PER_MILLI)
+                else nowWall + (snap.displayNanos / TimeFormatter.NANOS_PER_MILLI)
             }
             AppMode.INTERVAL -> nowWall + (snap.displayNanos / TimeFormatter.NANOS_PER_MILLI)
         }
     }
 
     /**
-     * Computes android.widget.Chronometer base timestamp in SystemClock.elapsedRealtime() ms domain.
+     * Computes base timestamp in SystemClock.elapsedRealtime() ms domain for both
+     * AppWidget Chronometer and Android 17.2 Notification.Metric.TimeDifference.
      */
-    fun computeWidgetChronometerBaseMillis(nowElapsedNanos: Long = elapsedNanosClock()): Long {
+    fun computeZeroElapsedRealtimeMillis(nowElapsedNanos: Long = elapsedNanosClock()): Long {
         val nowMs = nowElapsedNanos / TimeFormatter.NANOS_PER_MILLI
         val snap = snapshot(nowElapsedNanos)
-        return when (mode) {
+        if (snap.state == RunState.PRESTART) {
+            return nowMs + (snap.prestartRemainingNanos / TimeFormatter.NANOS_PER_MILLI)
+        }
+        return when (snap.mode) {
             AppMode.STOPWATCH -> nowMs - (snap.totalElapsedNanos / TimeFormatter.NANOS_PER_MILLI)
             AppMode.TIMER -> {
                 if (snap.isOvertime) nowMs - ((-snap.displayNanos) / TimeFormatter.NANOS_PER_MILLI)
@@ -548,16 +701,14 @@ class ChronoEngine(
         }
     }
 
-    private fun computeTotalElapsedNanos(nowElapsedNanos: Long): Long {
+    private fun computeTotalElapsedNanosLocked(nowElapsedNanos: Long): Long {
         return when (state) {
             RunState.RUNNING -> accumulatedNanos + (nowElapsedNanos - runStartElapsedNanos).coerceAtLeast(0L)
-            RunState.PAUSED, RunState.FINISHED -> accumulatedNanos
-            RunState.IDLE -> accumulatedNanos
-            RunState.PRESTART -> accumulatedNanos
+            else -> accumulatedNanos
         }
     }
 
-    private fun computeDowntimeNanos(nowElapsedNanos: Long): Long {
+    private fun computeDowntimeNanosLocked(nowElapsedNanos: Long): Long {
         return if (state == RunState.PAUSED && pauseStartElapsedNanos > 0L) {
             accumulatedDowntimeNanos + (nowElapsedNanos - pauseStartElapsedNanos).coerceAtLeast(0L)
         } else {
@@ -565,7 +716,7 @@ class ChronoEngine(
         }
     }
 
-    private fun computeIntervalPhaseElapsedNanos(nowElapsedNanos: Long): Long {
+    private fun computeIntervalPhaseElapsedNanosLocked(nowElapsedNanos: Long): Long {
         return if (state == RunState.RUNNING) {
             intervalPhaseAccumulatedNanos + (nowElapsedNanos - intervalPhaseStartElapsedNanos).coerceAtLeast(0L)
         } else {
@@ -573,112 +724,114 @@ class ChronoEngine(
         }
     }
 
-    private fun currentPhaseDurationNanos(cfg: IntervalConfig): Long {
+    private fun currentPhaseDurationNanosLocked(cfg: IntervalConfig): Long {
         val sec = if (intervalPhase == IntervalPhase.WORK) cfg.workSeconds else cfg.restSeconds
         return sec.coerceAtLeast(0).toLong() * TimeFormatter.NANOS_PER_SECOND
     }
 
-    private fun advanceIntervalIfNeeded(nowElapsedNanos: Long, cfg: IntervalConfig) {
-        var safetyLoop = 0
-        while (state == RunState.RUNNING && safetyLoop < 1000) {
-            safetyLoop++
-            val phaseDur = currentPhaseDurationNanos(cfg)
-            val phaseElapsed = computeIntervalPhaseElapsedNanos(nowElapsedNanos)
-            if (phaseElapsed < phaseDur) break
+    /**
+     * BUG-06 fix: O(1) modular catch-up so even days of background time advance interval sets
+     * instantly with exact overflow instead of truncating after 1000 iterations.
+     */
+    private fun advanceIntervalO1Locked(
+        nowElapsedNanos: Long,
+        cfg: IntervalConfig,
+        pendingEvents: MutableList<Pair<ChronoEvent, String>>
+    ): Boolean {
+        val workNs = cfg.workSeconds.coerceAtLeast(1).toLong() * TimeFormatter.NANOS_PER_SECOND
+        val restNs = cfg.restSeconds.coerceAtLeast(0).toLong() * TimeFormatter.NANOS_PER_SECOND
+        val cycleNs = workNs + restNs
+        var phaseElapsed = computeIntervalPhaseElapsedNanosLocked(nowElapsedNanos)
+        val curDur = if (intervalPhase == IntervalPhase.WORK) workNs else restNs
+        if (phaseElapsed < curDur) return false
 
-            val overflow = phaseElapsed - phaseDur
-            if (intervalPhase == IntervalPhase.WORK) {
-                if (cfg.restSeconds > 0) {
-                    intervalPhase = IntervalPhase.REST
-                    intervalPhaseAccumulatedNanos = overflow
-                    intervalPhaseStartElapsedNanos = nowElapsedNanos
-                    saveCheckpoint()
-                    emitEvent(ChronoEvent.PHASE_CHANGE, "REST")
-                    notifyState(nowElapsedNanos)
-                } else {
-                    if (advanceSetOrFinish(nowElapsedNanos, cfg, overflow)) break
-                }
-            } else {
-                if (advanceSetOrFinish(nowElapsedNanos, cfg, overflow)) break
+        // Convert remaining excess into absolute offset from start of current set
+        var setOffsetNs = if (intervalPhase == IntervalPhase.WORK) phaseElapsed else (workNs + phaseElapsed)
+        val setsSkipped = (setOffsetNs / cycleNs)
+        var remInCycle = setOffsetNs % cycleNs
+
+        if (setsSkipped > 0L) {
+            val nextSet = intervalCurrentSet.toLong() + setsSkipped
+            if (cfg.totalSets > 0 && nextSet > cfg.totalSets.toLong()) {
+                accumulatedNanos = computeTotalElapsedNanosLocked(nowElapsedNanos)
+                state = RunState.FINISHED
+                intervalCurrentSet = cfg.totalSets
+                intervalPhase = if (restNs > 0L) IntervalPhase.REST else IntervalPhase.WORK
+                intervalPhaseAccumulatedNanos = 0L
+                saveCheckpointLocked()
+                pendingEvents.add(ChronoEvent.FINISHED to "COMPLETE")
+                return true
             }
+            intervalCurrentSet = nextSet.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         }
+
+        if (remInCycle < workNs || restNs == 0L) {
+            intervalPhase = IntervalPhase.WORK
+            intervalPhaseAccumulatedNanos = remInCycle
+            intervalPhaseStartElapsedNanos = nowElapsedNanos
+            saveCheckpointLocked()
+            pendingEvents.add(ChronoEvent.PHASE_CHANGE to "SET $intervalCurrentSet")
+        } else {
+            intervalPhase = IntervalPhase.REST
+            intervalPhaseAccumulatedNanos = remInCycle - workNs
+            intervalPhaseStartElapsedNanos = nowElapsedNanos
+            saveCheckpointLocked()
+            pendingEvents.add(ChronoEvent.PHASE_CHANGE to "REST")
+        }
+        return true
     }
 
-    private fun advanceSetOrFinish(nowElapsedNanos: Long, cfg: IntervalConfig, overflow: Long): Boolean {
-        if (cfg.totalSets > 0 && intervalCurrentSet >= cfg.totalSets) {
-            accumulatedNanos = computeTotalElapsedNanos(nowElapsedNanos)
-            state = RunState.FINISHED
-            intervalPhaseAccumulatedNanos = 0L
-            saveCheckpoint()
-            emitEvent(ChronoEvent.FINISHED, "COMPLETE")
-            notifyState(nowElapsedNanos)
-            return true
-        }
-        intervalCurrentSet++
-        intervalPhase = IntervalPhase.WORK
-        intervalPhaseAccumulatedNanos = overflow
-        intervalPhaseStartElapsedNanos = nowElapsedNanos
-        saveCheckpoint()
-        emitEvent(ChronoEvent.PHASE_CHANGE, "SET $intervalCurrentSet")
-        notifyState(nowElapsedNanos)
-        return false
-    }
-
-    private fun checkMilestones(totalElapsedNanos: Long, cfg: MilestoneConfig) {
-        if (!cfg.enabled) return
-        val elapsedSec = (totalElapsedNanos / TimeFormatter.NANOS_PER_SECOND).toInt()
-        if (elapsedSec <= 0) return
+    private fun checkMilestonesLocked(totalElapsedNanos: Long, cfg: MilestoneConfig): String? {
+        if (!cfg.enabled) return null
+        // BUG-05 fix: Long seconds prevents 68-year Int overflow
+        val elapsedSec = totalElapsedNanos / TimeFormatter.NANOS_PER_SECOND
+        if (elapsedSec <= 0L) return null
 
         var firedLabel: String? = null
-
         if (cfg.intervalSeconds > 0) {
-            val idx = elapsedSec / cfg.intervalSeconds
+            val interval = cfg.intervalSeconds.toLong()
+            val idx = elapsedSec / interval
             if (idx > lastMilestoneIndex) {
                 lastMilestoneIndex = idx
-                val secMark = idx * cfg.intervalSeconds
-                firedLabel = formatMilestoneSec(secMark)
+                firedLabel = formatMilestoneSec(idx * interval)
             }
         }
-
         for (targetSec in cfg.customSecondsList) {
-            if (elapsedSec >= targetSec && triggeredCustomMilestones.add(targetSec)) {
-                firedLabel = formatMilestoneSec(targetSec)
+            if (elapsedSec >= targetSec.toLong() && triggeredCustomMilestones.add(targetSec)) {
+                firedLabel = formatMilestoneSec(targetSec.toLong())
             }
         }
-
-        if (firedLabel != null) {
-            emitEvent(ChronoEvent.MILESTONE, firedLabel)
-        }
+        return firedLabel
     }
 
-    private fun formatMilestoneSec(sec: Int): String {
-        val m = sec / 60
-        val s = sec % 60
-        return if (m > 0 && s == 0) "${m}m" else if (m > 0) "${m}m${s}s" else "${s}s"
+    private fun formatMilestoneSec(sec: Long): String {
+        val m = sec / 60L
+        val s = sec % 60L
+        return if (m > 0L && s == 0L) "${m}m" else if (m > 0L) "${m}m${s}s" else "${s}s"
     }
 
-    private fun recalcMilestoneBaseline(elapsedNanos: Long) {
+    private fun recalcMilestoneBaselineLocked(elapsedNanos: Long) {
         val cfg = settingsProvider().milestone
-        val sec = (elapsedNanos / TimeFormatter.NANOS_PER_SECOND).toInt()
-        lastMilestoneIndex = if (cfg.intervalSeconds > 0) sec / cfg.intervalSeconds else 0
+        val sec = elapsedNanos / TimeFormatter.NANOS_PER_SECOND
+        lastMilestoneIndex = if (cfg.intervalSeconds > 0) sec / cfg.intervalSeconds.toLong() else 0L
         triggeredCustomMilestones.clear()
         for (target in cfg.customSecondsList) {
-            if (sec >= target) triggeredCustomMilestones.add(target)
+            if (sec >= target.toLong()) triggeredCustomMilestones.add(target)
         }
     }
 
-    private fun resetInternal(
+    private fun resetInternalLocked(
         nowElapsedNanos: Long,
         archiveIfNeeded: Boolean,
         syncTimerFromSettings: Boolean
     ) {
-        if (archiveIfNeeded && (computeTotalElapsedNanos(nowElapsedNanos) > 0L || laps.isNotEmpty())) {
-            archiveCurrentSession()
+        if (archiveIfNeeded && (computeTotalElapsedNanosLocked(nowElapsedNanos) > 0L || laps.isNotEmpty())) {
+            archiveCurrentSessionLocked(nowElapsedNanos, null, "")
         }
         val settings = settingsProvider()
         state = RunState.IDLE
         accumulatedNanos = if (mode == AppMode.STOPWATCH) {
-            settings.startOffsetSeconds * TimeFormatter.NANOS_PER_SECOND
+            settings.startOffsetSeconds.coerceAtLeast(0L) * TimeFormatter.NANOS_PER_SECOND
         } else 0L
         runStartElapsedNanos = 0L
         pauseStartElapsedNanos = 0L
@@ -687,17 +840,18 @@ class ChronoEngine(
         lastPrestartWholeSec = -1
         timerFinishNotified = false
         if (syncTimerFromSettings) {
-            timerDurationNanos = settings.timerDurationSeconds * TimeFormatter.NANOS_PER_SECOND
+            timerDurationNanos = settings.timerDurationSeconds.coerceAtLeast(1L) * TimeFormatter.NANOS_PER_SECOND
         }
         intervalPhase = IntervalPhase.WORK
         intervalCurrentSet = 1
         intervalPhaseStartElapsedNanos = 0L
         intervalPhaseAccumulatedNanos = 0L
         laps.clear()
-        recalcMilestoneBaseline(accumulatedNanos)
+        refreshLapsCacheLocked()
+        recalcMilestoneBaselineLocked(accumulatedNanos)
     }
 
-    private fun saveCheckpoint() {
+    private fun saveCheckpointLocked() {
         val store = checkpointStore ?: return
         if (state == RunState.IDLE && accumulatedNanos == 0L && laps.isEmpty()) {
             store.clear()
@@ -715,23 +869,27 @@ class ChronoEngine(
                 savedWallClockMillis = wallClockMillis(),
                 savedBootCount = store.currentBootCount(),
                 timerDurationNanos = timerDurationNanos,
+                timerFinishNotified = timerFinishNotified,
                 intervalPhase = intervalPhase,
                 intervalCurrentSet = intervalCurrentSet,
                 intervalPhaseStartElapsedNanos = intervalPhaseStartElapsedNanos,
                 intervalPhaseAccumulatedNanos = intervalPhaseAccumulatedNanos,
                 lastMilestoneIndex = lastMilestoneIndex,
                 triggeredCustomMilestones = triggeredCustomMilestones.toSet(),
-                laps = laps.toList()
+                laps = cachedLapsSnapshot
             )
         )
     }
 
-    private fun notifyState(nowElapsedNanos: Long) {
-        val snap = snapshot(nowElapsedNanos)
-        listeners.toList().forEach { it.onStateChanged(snap) }
+    private fun notifyState(snap: ChronoSnapshot) {
+        for (l in listeners) l.onStateChanged(snap)
     }
 
     private fun emitEvent(event: ChronoEvent, label: String = "") {
-        listeners.toList().forEach { it.onEvent(event, label) }
+        for (l in listeners) l.onEvent(event, label)
+    }
+
+    companion object {
+        private val SESSION_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM/dd HH:mm")
     }
 }

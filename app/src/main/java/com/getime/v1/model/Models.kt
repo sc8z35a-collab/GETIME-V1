@@ -29,22 +29,22 @@ enum class HourDisplayMode(val jpLabel: String) {
 }
 
 enum class FontChoice(val assetPath: String, val jpLabel: String, val hasOpsz: Boolean) {
-    INTER_VARIABLE("fonts/inter_variable.ttf", "Inter Variable (スイス)", true),
-    JETBRAINS_MONO_VARIABLE("fonts/jetbrains_mono_variable.ttf", "JetBrains Mono (計器)", false)
+    INTER_VARIABLE("fonts/inter_variable.ttf", "Inter (スイス)", true),
+    JETBRAINS_MONO_VARIABLE("fonts/jetbrains_mono_variable.ttf", "JetBrains Mono", false)
 }
 
 enum class AccentPreset(val colorInt: Int, val jpLabel: String) {
-    BRAUN_ORANGE(0xFFFF5500.toInt(), "Braun Signal Orange"),
-    SWISS_RED(0xFFFF2D20.toInt(), "Swiss Railway Red"),
-    BRAUN_YELLOW(0xFFFFD000.toInt(), "Braun Chrono Yellow"),
-    PURE_WHITE(0xFFFFFFFF.toInt(), "Pure Monochrome"),
-    CUSTOM(0xFFFF5500.toInt(), "カスタムHEX (1677万色)")
+    BRAUN_ORANGE(0xFFFF5500.toInt(), "Braun Orange"),
+    SWISS_RED(0xFFFF2D20.toInt(), "Swiss Red"),
+    BRAUN_YELLOW(0xFFFFD000.toInt(), "Chrono Yellow"),
+    PURE_WHITE(0xFFFFFFFF.toInt(), "Monochrome"),
+    CUSTOM(0xFFFF5500.toInt(), "カスタム1677万色")
 }
 
 enum class ButtonLayoutMode(val jpLabel: String) {
-    MORPH_TWO_BUTTON("2ボタン変身型 (ミニマル)"),
-    THREE_BUTTON("常時3ボタン (Reset / Start / Lap)"),
-    FULLSCREEN_TAP("画面全域タップ (ボタン最小)")
+    DUAL_FIXED("2ボタン固定 (STOP & LAP)"),
+    THREE_BUTTON("3ボタン (Reset / Start / Lap)"),
+    FULLSCREEN_TAP("画面全域タップ")
 }
 
 enum class TouchTriggerMode(val jpLabel: String) {
@@ -53,20 +53,20 @@ enum class TouchTriggerMode(val jpLabel: String) {
 }
 
 enum class OrientationLock(val jpLabel: String) {
-    AUTO("縦横自動 (横は巨大表示)"),
-    PORTRAIT("縦画面固定"),
-    LANDSCAPE("横画面固定")
+    AUTO("縦横自動"),
+    PORTRAIT("縦固定"),
+    LANDSCAPE("横固定")
 }
 
 enum class HapticProfile(val jpLabel: String) {
     MECHANICAL_CHRONO("機械式クロノグラフ"),
     MICRO_TICK("超微細クリック"),
-    STRONG_PULSE("強め確実パルス")
+    STRONG_PULSE("強めパルス")
 }
 
 enum class VolumeKeyAction(val jpLabel: String) {
     START_STOP("スタート / ストップ"),
-    LAP("ラップ / スプリット"),
+    LAP("ラップ"),
     NONE("無効")
 }
 
@@ -99,6 +99,7 @@ data class SessionRecord(
     val downtimeNanos: Long,
     val createdEpochMillis: Long,
     val distanceMeters: Double = 0.0,
+    val lapCount: Int = 0,
     val laps: List<LapRecord> = emptyList()
 )
 
@@ -112,64 +113,64 @@ data class IntervalConfig(
 data class MilestoneConfig(
     val enabled: Boolean = false,
     val intervalSeconds: Int = 60, // 0 = disabled periodic
-    val customSecondsList: List<Int> = emptyList(), // arbitrary custom timestamps
+    val customSecondsList: List<Int> = emptyList(),
     val visualFlash: Boolean = true,
     val hapticPulse: Boolean = true
 )
 
 data class AppSettings(
-    // Visual & Typography (Q1-Q6, Q31-Q35)
+    // Visual & Typography
     val accentPreset: AccentPreset = AccentPreset.BRAUN_ORANGE,
     val customAccentColor: Int = 0xFFFF5500.toInt(),
     val backgroundColor: Int = 0xFF000000.toInt(),
     val primaryTextColor: Int = 0xFFFFFFFF.toInt(),
-    val secondaryTextAlpha: Float = 0.52f, // decimal digits opacity
+    val secondaryTextAlpha: Float = 0.52f,
     val fontChoice: FontChoice = FontChoice.INTER_VARIABLE,
-    val fontWeight: Int = 320, // 100..900 continuous
-    val letterSpacingEm: Float = -0.02f, // -0.06..0.12
-    val timeScale: Float = 1.0f, // 0.65..1.45
-    val decimalScaleRatio: Float = 0.44f, // 0.28..0.85
+    val fontWeight: Int = 320,
+    val letterSpacingEm: Float = -0.02f,
+    val timeScale: Float = 1.0f,
+    val decimalScaleRatio: Float = 0.44f,
     val precisionMode: PrecisionMode = PrecisionMode.MILLISECONDS,
     val hourDisplayMode: HourDisplayMode = HourDisplayMode.AUTO,
-    val digitRollTransition: Boolean = false, // Q35-A optional subtle vertical roll on >= seconds
-    val showChronoRing: Boolean = true, // Q2-B / Q31-A Swiss 60s precision dial
+    val digitRollTransition: Boolean = false,
+    val showChronoRing: Boolean = true,
     val showLapMarkersOnRing: Boolean = true,
-    val showCurrentLapSubline: Boolean = true,
-    val showDowntimeSubline: Boolean = true,
-    val hudMirrorMode: Boolean = false, // Q12-A
+    val hudMirrorMode: Boolean = false,
 
-    // Input & Ergonomics (Q7-Q12, Q36-Q37)
+    // Input & Ergonomics
     val touchTriggerMode: TouchTriggerMode = TouchTriggerMode.ACTION_DOWN_ZERO_LATENCY,
-    val buttonLayoutMode: ButtonLayoutMode = ButtonLayoutMode.MORPH_TWO_BUTTON,
+    val buttonLayoutMode: ButtonLayoutMode = ButtonLayoutMode.DUAL_FIXED,
     val swapButtonsLeftRight: Boolean = false,
-    val bottomThumbOffsetDp: Int = 0, // -24..64 dp vertical thumb positioning
+    val bottomThumbOffsetDp: Int = 0,
     val volumeUpAction: VolumeKeyAction = VolumeKeyAction.START_STOP,
     val volumeDownAction: VolumeKeyAction = VolumeKeyAction.LAP,
     val orientationLock: OrientationLock = OrientationLock.AUTO,
 
-    // Haptics & Milestones (Q13-Q15, Q38-Q39)
+    // Haptics & Milestones
     val hapticsEnabled: Boolean = true,
     val hapticProfile: HapticProfile = HapticProfile.MECHANICAL_CHRONO,
-    val hapticIntensity: Float = 0.85f, // 0.0..1.0
+    val hapticIntensity: Float = 0.90f,
     val hapticOnStartStop: Boolean = true,
     val hapticOnLap: Boolean = true,
     val hapticOnReset: Boolean = true,
     val hapticOnMilestone: Boolean = true,
+    val hapticOnRelease: Boolean = true,
     val milestone: MilestoneConfig = MilestoneConfig(),
 
-    // Measurement extensions (Q18-Q20)
+    // Measurement extensions
     val startOffsetSeconds: Long = 0L,
-    val prestartSeconds: Int = 0, // 0 = off, 3 = 3-2-1, etc.
+    val prestartSeconds: Int = 0,
     val autoArchiveOnReset: Boolean = true,
-    val timerDurationSeconds: Long = 180L, // default 3:00
+    val timerDurationSeconds: Long = 180L,
     val timerAllowOvertime: Boolean = true,
     val intervalConfig: IntervalConfig = IntervalConfig(),
 
-    // OS Integration & Display protection (Q22-Q26, Q40)
+    // OS Integration & Display protection & Telemetry HUD (5-3)
     val liveUpdatesEnabled: Boolean = true,
     val keepScreenOnWhileRunning: Boolean = true,
-    val autoDimAfterSeconds: Int = 0, // 0 = off, e.g. 60, 120, 300
+    val autoDimAfterSeconds: Int = 0,
     val amoledPixelShift: Boolean = true,
+    val showPerfHud: Boolean = false,
     val floatingPillAlpha: Float = 0.88f,
     val floatingPillScale: Float = 1.0f,
 

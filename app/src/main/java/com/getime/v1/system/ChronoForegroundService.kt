@@ -26,62 +26,79 @@ import com.getime.v1.model.PrecisionMode
 import com.getime.v1.model.RunState
 import com.getime.v1.model.TimeFormatter
 import com.getime.v1.ui.MainActivity
+import java.time.Duration
 
 /**
- * Background survival + Android 16/17 Live Updates & HyperOS 3 Hyper Island notification service.
- * Strictly respects user's zero-permission-popup-on-first-launch policy: starts gracefully only when
- * notifications are permitted or updates silently without crashing.
+ * Android 16 / 17.2 Live Updates & HyperOS 3 Hyper Island background service.
+ * Fixes:
+ * - BUG-07: Always calls startForeground() in onStartCommand() before stopSelf() to avoid
+ *   ForegroundServiceDidNotStartInTimeException, and avoids redundant startForegroundService() calls.
+ * - BUG-22: Throttles NotificationManager.notify() to <= 1 Hz on actual progress/second changes
+ *   so Android 16/17 notification rate limiting never drops Live Updates.
+ * - BUG-23: Uses Android 17.2 Notification.MetricStyle + Metric.TimeDifference.forStopwatch/forTimer
+ *   when on CINNAMON_BUN_2+, with safe fallback to Chronometer + ProgressStyle + shortCriticalText.
  */
 class ChronoForegroundService : Service(), ChronoListener {
 
     private val handler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
-    private var isForegroundStarted = false
+    private var lastNotifiedSecond: Long = Long.MIN_VALUE
+    private var lastNotifiedPct: Int = -1
 
     private val backgroundTicker = object : Runnable {
         override fun run() {
             val app = GetimeApp.get(this@ChronoForegroundService)
             val snap = app.engine.tick()
             if (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART) {
-                // Keep ProgressStyle / critical text fresh every 1s for Timer/Interval
+                // BUG-22 fix: throttle notification updates to only when integer percent/second changes
                 if (snap.mode != AppMode.STOPWATCH) {
-                    postNotification(snap)
+                    val curSec = snap.displayNanos / TimeFormatter.NANOS_PER_SECOND
+                    val curPct = (snap.dialProgressFraction * 100f).toInt().coerceIn(0, 100)
+                    if (curSec != lastNotifiedSecond || curPct != lastNotifiedPct) {
+                        lastNotifiedSecond = curSec
+                        lastNotifiedPct = curPct
+                        postNotification(snap)
+                    }
                 }
-                handler.postDelayed(this, 200L)
+                handler.postDelayed(this, 250L)
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-        val app = GetimeApp.get(this)
-        app.engine.addListener(this)
+        GetimeApp.get(this).engine.addListener(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = GetimeApp.get(this)
         val snap = app.engine.snapshot()
-        if (!app.settingsStore.current.liveUpdatesEnabled || snap.state == RunState.IDLE) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
         val notification = buildLiveUpdateNotification(snap)
+
+        // BUG-07 fix: always fulfill startForeground contract cleanly before deciding to stop
         try {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             )
-            isForegroundStarted = true
+            isServiceActive = true
         } catch (_: Throwable) {
-            // Gracefully handle foreground restriction without crashing
+            isServiceActive = false
             stopSelf()
             return START_NOT_STICKY
         }
 
-        manageWakeLock(snap.state == RunState.RUNNING || snap.state == RunState.PRESTART)
-        scheduleTicker(snap.state == RunState.RUNNING || snap.state == RunState.PRESTART)
+        if (!app.settingsStore.current.liveUpdatesEnabled || snap.state == RunState.IDLE) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            isServiceActive = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val active = snap.state == RunState.RUNNING || snap.state == RunState.PRESTART
+        manageWakeLock(active)
+        scheduleTicker(active)
         return START_STICKY
     }
 
@@ -92,34 +109,42 @@ class ChronoForegroundService : Service(), ChronoListener {
             GetimeApp.get(this).engine.removeListener(this)
         } catch (_: Throwable) {
         }
-        isForegroundStarted = false
+        isServiceActive = false
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStateChanged(snapshot: ChronoSnapshot) {
-        val app = GetimeApp.get(this)
-        if (!app.settingsStore.current.liveUpdatesEnabled || snapshot.state == RunState.IDLE) {
-            stopSelf()
-            return
+        handler.post {
+            val app = GetimeApp.get(this)
+            if (!app.settingsStore.current.liveUpdatesEnabled || snapshot.state == RunState.IDLE) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                isServiceActive = false
+                stopSelf()
+                return@post
+            }
+            lastNotifiedSecond = Long.MIN_VALUE
+            lastNotifiedPct = -1
+            postNotification(snapshot)
+            val active = snapshot.state == RunState.RUNNING || snapshot.state == RunState.PRESTART
+            manageWakeLock(active)
+            scheduleTicker(active)
         }
-        postNotification(snapshot)
-        val active = snapshot.state == RunState.RUNNING || snapshot.state == RunState.PRESTART
-        manageWakeLock(active)
-        scheduleTicker(active)
     }
 
     override fun onEvent(event: ChronoEvent, label: String) {
         if (event == ChronoEvent.PHASE_CHANGE || event == ChronoEvent.FINISHED || event == ChronoEvent.MILESTONE) {
-            postNotification(GetimeApp.get(this).engine.snapshot())
+            handler.post {
+                postNotification(GetimeApp.get(this).engine.snapshot())
+            }
         }
     }
 
     private fun scheduleTicker(active: Boolean) {
         handler.removeCallbacks(backgroundTicker)
         if (active) {
-            handler.postDelayed(backgroundTicker, 200L)
+            handler.postDelayed(backgroundTicker, 250L)
         }
     }
 
@@ -132,7 +157,6 @@ class ChronoForegroundService : Service(), ChronoListener {
                 }
             }
             if (wakeLock?.isHeld == false) {
-                // Refresh partial wakelock cleanly
                 wakeLock?.acquire(12 * 60 * 60 * 1000L)
             }
         } else {
@@ -148,7 +172,7 @@ class ChronoForegroundService : Service(), ChronoListener {
     }
 
     private fun postNotification(snap: ChronoSnapshot) {
-        if (!isForegroundStarted) return
+        if (!isServiceActive) return
         val nm = getSystemService(NotificationManager::class.java)
         try {
             nm.notify(NOTIFICATION_ID, buildLiveUpdateNotification(snap))
@@ -171,7 +195,7 @@ class ChronoForegroundService : Service(), ChronoListener {
         val isCountDown = (snap.mode == AppMode.TIMER && !snap.isOvertime) || snap.mode == AppMode.INTERVAL
 
         val title = when (snap.mode) {
-            AppMode.STOPWATCH -> if (isRunning) "GETIME · 計測中" else if (isPaused) "GETIME · 一時停止" else "GETIME · 準備中"
+            AppMode.STOPWATCH -> if (isRunning) "GETIME · 計測中" else if (isPaused) "GETIME · 一時停止" else "GETIME"
             AppMode.TIMER -> if (snap.isOvertime) "GETIME · 時間超過" else if (isRunning) "GETIME · タイマー" else "GETIME · 一時停止"
             AppMode.INTERVAL -> {
                 val setInfo = if (snap.intervalTotalSets > 0) "${snap.intervalCurrentSet}/${snap.intervalTotalSets}" else "#${snap.intervalCurrentSet}"
@@ -191,7 +215,7 @@ class ChronoForegroundService : Service(), ChronoListener {
 
         val chipText = when {
             isPaused -> "PAUSE"
-            snap.mode == AppMode.INTERVAL -> "${snap.intervalPhase.label}"
+            snap.mode == AppMode.INTERVAL -> snap.intervalPhase.label
             snap.mode == AppMode.TIMER && snap.isOvertime -> "OVER"
             snap.laps.isNotEmpty() -> "L${snap.laps.size}"
             else -> "RUN"
@@ -214,6 +238,7 @@ class ChronoForegroundService : Service(), ChronoListener {
                 .setUsesChronometer(true)
                 .setChronometerCountDown(isCountDown)
                 .setWhen(app.engine.computeNotificationWhenMillis())
+                .setShortCriticalText(chipText)
         } else {
             builder
                 .setShowWhen(false)
@@ -221,11 +246,8 @@ class ChronoForegroundService : Service(), ChronoListener {
                 .setShortCriticalText(chipText)
         }
 
-        // Request Android 16/17 Live Update promotion (status bar chip + lockscreen + Hyper Island)
-        val extras = Bundle().apply {
-            putBoolean("android.requestPromotedOngoing", true)
-        }
-        builder.addExtras(extras)
+        // Request Android 16/17 Live Update promotion
+        builder.addExtras(Bundle().apply { putBoolean("android.requestPromotedOngoing", true) })
         if (Build.VERSION.SDK_INT >= 37) {
             try {
                 builder.setRequestPromotedOngoing(true)
@@ -233,8 +255,33 @@ class ChronoForegroundService : Service(), ChronoListener {
             }
         }
 
-        // ProgressStyle for Timer / Interval (qualifies directly for Android 16/17 Live Updates)
-        if (snap.mode == AppMode.TIMER && !snap.isOvertime || snap.mode == AppMode.INTERVAL) {
+        // BUG-23 & 5-1: Android 17.2 Notification.MetricStyle (native stopwatch/timer live metric chip)
+        var appliedMetricStyle = false
+        if (isAndroid17_2OrHigher()) {
+            try {
+                val fmt = Notification.Metric.TimeDifference.FORMAT_CHRONOMETER
+                val zeroElapsedMs = app.engine.computeZeroElapsedRealtimeMillis()
+                val timeMetricVal = when {
+                    isRunning && !isCountDown -> Notification.Metric.TimeDifference.forStopwatch(zeroElapsedMs, fmt)
+                    isRunning && isCountDown -> Notification.Metric.TimeDifference.forTimer(zeroElapsedMs, fmt)
+                    !isCountDown -> Notification.Metric.TimeDifference.forPausedStopwatch(
+                        Duration.ofNanos(snap.totalElapsedNanos.coerceAtLeast(0L)), fmt
+                    )
+                    else -> Notification.Metric.TimeDifference.forPausedTimer(
+                        Duration.ofNanos(snap.displayNanos.coerceAtLeast(0L)), fmt
+                    )
+                }
+                val metricStyle = Notification.MetricStyle()
+                    .addMetric(Notification.Metric(timeMetricVal, snap.mode.shortLabel))
+                    .setCriticalMetric(0)
+                builder.setStyle(metricStyle)
+                appliedMetricStyle = true
+            } catch (_: Throwable) {
+            }
+        }
+
+        // Fallback ProgressStyle on Android 16..17.1 for Timer/Interval
+        if (!appliedMetricStyle && ((snap.mode == AppMode.TIMER && !snap.isOvertime) || snap.mode == AppMode.INTERVAL)) {
             try {
                 val pct = (snap.dialProgressFraction * 100f).toInt().coerceIn(0, 100)
                 val progressStyle = Notification.ProgressStyle()
@@ -245,7 +292,6 @@ class ChronoForegroundService : Service(), ChronoListener {
             }
         }
 
-        // Action 1: Pause / Resume
         val toggleAction = Notification.Action.Builder(
             Icon.createWithResource(this, R.drawable.ic_chrono_stat),
             if (isRunning) "一時停止" else "再開",
@@ -253,7 +299,6 @@ class ChronoForegroundService : Service(), ChronoListener {
         ).build()
         builder.addAction(toggleAction)
 
-        // Action 2: Lap (when running in stopwatch) or Reset (when paused)
         if (isRunning && snap.mode == AppMode.STOPWATCH) {
             val lapAction = Notification.Action.Builder(
                 Icon.createWithResource(this, R.drawable.ic_chrono_stat),
@@ -273,6 +318,14 @@ class ChronoForegroundService : Service(), ChronoListener {
         return builder.build()
     }
 
+    private fun isAndroid17_2OrHigher(): Boolean {
+        return try {
+            Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.CINNAMON_BUN_2
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun actionPendingIntent(action: String, reqCode: Int): PendingIntent {
         val intent = Intent(this, ChronoActionReceiver::class.java).setAction(action)
         return PendingIntent.getBroadcast(
@@ -285,6 +338,9 @@ class ChronoForegroundService : Service(), ChronoListener {
 
     companion object {
         const val NOTIFICATION_ID = 1001
+
+        @Volatile
+        private var isServiceActive: Boolean = false
 
         fun hasNotificationPermission(context: Context): Boolean {
             return context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
@@ -302,14 +358,16 @@ class ChronoForegroundService : Service(), ChronoListener {
 
         fun sync(context: Context) {
             if (!hasNotificationPermission(context)) return
-            val intent = Intent(context, ChronoForegroundService::class.java)
+            // BUG-07 fix: if already running, listener updates notification directly without redundant startForegroundService
+            if (isServiceActive) return
             try {
-                context.startForegroundService(intent)
+                context.startForegroundService(Intent(context, ChronoForegroundService::class.java))
             } catch (_: Throwable) {
             }
         }
 
         fun stop(context: Context) {
+            if (!isServiceActive) return
             try {
                 context.stopService(Intent(context, ChronoForegroundService::class.java))
             } catch (_: Throwable) {
