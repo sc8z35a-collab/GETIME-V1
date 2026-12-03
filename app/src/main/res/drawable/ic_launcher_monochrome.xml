@@ -4,8 +4,9 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- OS-67: Clean double 180-degree arcs -->
     <path
-        android:pathData="M54,24 A30,30 0 1,1 53.99,24 Z"
+        android:pathData="M54,24 a30,30 0 1,0 0,60 a30,30 0 1,0 0,-60 Z"
         android:strokeColor="#FFFFFF"
         android:strokeWidth="2.2" />
     <path
@@ -19,5 +20,5 @@
         android:strokeLineCap="round" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,51 A3,3 0 1,1 53.99,51 Z" />
+        android:pathData="M54,51 a3,3 0 1,0 0,6 a3,3 0 1,0 0,-6 Z" />
 </vector>

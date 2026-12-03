@@ -12,16 +12,23 @@ import com.getime.v1.hardware.FontManager
 import com.getime.v1.model.*
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
  * Tactile Braun / Swiss chronograph pusher controls with:
  * - 480Hz unbuffered touch input (requestUnbufferedDispatch(SOURCE_TOUCHSCREEN))
- * - Fixed dual-button layout by default (3a-A): START/STOP/RESUME + LAP/RESET
- * - Under-damped 120Hz mechanical spring depression (0.85x) & elastic overshoot rebound (1.035x -> 1.0x)
- * - Dual-harmonic expanding shockwave ripple rings (zero-alloc fixed pool)
- * - Mechanical outer bezel contraction & impact flash glow
- * - Two-stage tactile callbacks: ACTION_DOWN engagement + ACTION_UP spring-return release
+ * - Fixed dual-button layout by default (START/STOP/RESUME + LAP/RESET)
+ * - Exact analytical 120Hz springs + dual-harmonic shockwaves + bezel contraction
+ * - Fixes HW-63..71:
+ *   * Full multi-touch activePointerId tracking (ACTION_POINTER_DOWN/UP/MOVE/CANCEL)
+ *   * Disabled pushers reject hits (no ghost shockwaves/recoil/callbacks/release haptics)
+ *   * Geometry precomputed in updateGeometry() before hitTest (never stale on first 480Hz touch)
+ *   * Nearest-target hit selection & width-capped radii preventing button collisions on narrow screens
+ *   * Unclipped shockwaves, zero final-frame ghosting, zero-alloc timing & Paint.FontMetrics
+ *   * swapButtonsLeftRight in FULLSCREEN_TAP, smooth fill cross-fade, WCAG 2.1 luminance contrast
+ *   * Clears stuck press state on window focus loss / detach, requestLayout on layout-mode switch,
+ *     auto-fitted button label text, dynamic density, TalkBack performClick/contentDescription
  */
 class TactilePusherView(
     context: Context,
@@ -39,35 +46,40 @@ class TactilePusherView(
     var callbacks: ActionCallbacks? = null
     var onNeedAnimationFrame: (() -> Unit)? = null
 
-    private val density = resources.displayMetrics.density
+    private val density: Float
+        get() = resources.displayMetrics.density
+
     private var settings: AppSettings = AppSettings()
     private var runState: RunState = RunState.IDLE
     private var appMode: AppMode = AppMode.STOPWATCH
 
-    // Elastic mechanical springs (snappy depression + subtle physical rebound overshoot)
+    // Elastic mechanical springs
     private val primaryPressSpring = SpringValue(1f, stiffness = 780f, damping = 23f)
     private val secondaryPressSpring = SpringValue(1f, stiffness = 780f, damping = 23f)
     private val resetPressSpring = SpringValue(1f, stiffness = 780f, damping = 23f)
     private val primaryBezelSpring = SpringValue(1f, stiffness = 620f, damping = 26f)
     private val activeFillSpring = SpringValue(1f, stiffness = 290f, damping = 26f)
 
-    // Impact glow flash per button (decays sharply over ~160ms)
+    // Impact glow flash per button
     private var primaryImpactGlow = 0f
     private var secondaryImpactGlow = 0f
     private var resetImpactGlow = 0f
 
-    // Zero-allocation fixed shockwave ripple pool (4 concurrent waves)
+    // Zero-allocation fixed shockwave ripple pool
     private val waveActive = BooleanArray(4)
     private val waveX = FloatArray(4)
     private val waveY = FloatArray(4)
     private val waveBaseR = FloatArray(4)
+    private val waveMaxExpand = FloatArray(4)
     private val waveProgress = FloatArray(4)
     private val waveColor = IntArray(4)
     private var waveCursor = 0
 
     private enum class HitTarget { NONE, PRIMARY, SECONDARY, RESET }
     private var activeDownTarget = HitTarget.NONE
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
 
+    private var geometryDirty = true
     private var primaryX = 0f
     private var primaryY = 0f
     private var primaryR = 0f
@@ -76,11 +88,18 @@ class TactilePusherView(
     private var secondaryY = 0f
     private var secondaryR = 0f
     private var secondaryVisible = false
+    private var secondaryEnabled = false
 
     private var resetX = 0f
     private var resetY = 0f
     private var resetR = 0f
     private var resetVisible = false
+    private var resetEnabled = false
+
+    // Zero-alloc scratch fields for timing & font metrics (HW-69)
+    private var scratchExactNanos = 0L
+    private var scratchLagMs = 0f
+    private val reusableFm = Paint.FontMetrics()
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -90,26 +109,77 @@ class TactilePusherView(
         typeface = fontManager.mono(650)
     }
 
+    init {
+        isClickable = true
+        isFocusable = true
+        contentDescription = "クロノグラフ操作ボタン"
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        // Bypass Android VSync touch buffering so even the very first ACTION_DOWN uses raw 480Hz input
         try {
             requestUnbufferedDispatch(InputDevice.SOURCE_TOUCHSCREEN)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        cancelActiveTouchState()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) {
+            cancelActiveTouchState()
+        }
+    }
+
+    private fun cancelActiveTouchState() {
+        if (activeDownTarget != HitTarget.NONE || activePointerId != MotionEvent.INVALID_POINTER_ID) {
+            activeDownTarget = HitTarget.NONE
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            releasePressVisuals()
+            onNeedAnimationFrame?.invoke()
+            invalidate()
         }
     }
 
     fun update(newSettings: AppSettings, newState: RunState, newMode: AppMode) {
+        val layoutChanged = settings.buttonLayoutMode != newSettings.buttonLayoutMode
         settings = newSettings
         runState = newState
         appMode = newMode
+        geometryDirty = true
 
         activeFillSpring.target = when (runState) {
             RunState.IDLE, RunState.PAUSED -> 1f
             RunState.RUNNING, RunState.PRESTART, RunState.FINISHED -> 0f
         }
+        updateAccessibilityDescription()
+
+        if (layoutChanged) {
+            requestLayout()
+        }
+        if (width > 0 && height > 0) {
+            updateGeometry(width.toFloat(), height.toFloat())
+        }
         onNeedAnimationFrame?.invoke()
         invalidate()
+    }
+
+    private fun updateAccessibilityDescription() {
+        val pri = when (runState) {
+            RunState.IDLE, RunState.FINISHED -> "スタート"
+            RunState.PRESTART, RunState.RUNNING -> "ストップ"
+            RunState.PAUSED -> "再開"
+        }
+        val sec = when {
+            runState == RunState.PAUSED || runState == RunState.FINISHED -> "リセット"
+            appMode == AppMode.STOPWATCH -> "ラップ"
+            else -> ""
+        }
+        contentDescription = if (sec.isNotEmpty()) "$pri と $sec ボタン" else "$pri ボタン"
     }
 
     fun stepAnimation(dtSeconds: Float): Boolean {
@@ -132,18 +202,21 @@ class TactilePusherView(
             any = true
         }
 
+        // HW-68: Always invalidate on the frame a shockwave clears so no ghost ring remains
+        var waveClearedThisFrame = false
         for (i in waveActive.indices) {
             if (waveActive[i]) {
                 waveProgress[i] += dtSeconds * 3.1f
                 if (waveProgress[i] >= 1f) {
                     waveActive[i] = false
+                    waveClearedThisFrame = true
                 } else {
                     any = true
                 }
             }
         }
 
-        if (any) invalidate()
+        if (any || waveClearedThisFrame) invalidate()
         return any
     }
 
@@ -154,210 +227,237 @@ class TactilePusherView(
         waveX[idx] = x
         waveY[idx] = y
         waveBaseR[idx] = baseR
+        // HW-67: Bound maximum shockwave radius strictly inside view bounds so rings never clip flat
+        val maxAvail = min(
+            min(x - 2f * density, width - x - 2f * density),
+            min(y - 2f * density, height - y - 2f * density)
+        ).coerceAtLeast(baseR * 1.15f)
+        val desiredMax = baseR * 1.72f
+        val effectiveMax = min(desiredMax, maxAvail)
+        waveMaxExpand[idx] = ((effectiveMax / baseR.coerceAtLeast(1f)) - 1.02f).coerceAtLeast(0.12f)
         waveProgress[idx] = 0f
         waveColor[idx] = color
     }
 
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val desiredH = when (settings.buttonLayoutMode) {
-            ButtonLayoutMode.FULLSCREEN_TAP -> (76 * density).roundToInt()
-            else -> (126 * density).roundToInt()
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        geometryDirty = true
+        if (w > 0 && h > 0) {
+            updateGeometry(w.toFloat(), h.toFloat())
         }
-        val w = MeasureSpec.getSize(widthMeasureSpec)
-        setMeasuredDimension(w, resolveSize(desiredH, heightMeasureSpec))
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val d = density
+        val desiredH = when (settings.buttonLayoutMode) {
+            ButtonLayoutMode.FULLSCREEN_TAP -> (92 * d).roundToInt()
+            else -> (144 * d).roundToInt()
+        }
+        val defaultW = (320 * d).roundToInt()
+        setMeasuredDimension(
+            resolveSize(defaultW, widthMeasureSpec),
+            resolveSize(desiredH, heightMeasureSpec)
+        )
+    }
+
+    /**
+     * HW-65 & HW-66: Precomputes collision-free button centers, radii, and enabled flags
+     * independent of onDraw() so 480Hz touches never hit stale coordinates.
+     */
+    private fun updateGeometry(w: Float, h: Float) {
+        geometryDirty = false
+        val d = density
+        val cy = h * 0.5f
+        val swap = if (settings.swapButtonsLeftRight) -1f else 1f
+        val isLapSupported = (appMode == AppMode.STOPWATCH)
+
+        when (settings.buttonLayoutMode) {
+            ButtonLayoutMode.DUAL_FIXED -> {
+                val maxRByWidth = (w - 48f * d) / 4.6f
+                val btnR = min(min(40f * d, h * 0.34f), maxRByWidth).coerceAtLeast(22f * d)
+                val minSpread = btnR * 1.24f
+                val spread = min(w * 0.24f, 94f * d).coerceAtLeast(minSpread).coerceAtMost((w * 0.5f) - btnR - 10f * d)
+
+                primaryR = btnR
+                primaryX = w * 0.5f + spread * swap
+                primaryY = cy
+
+                secondaryVisible = true
+                secondaryR = btnR * 0.90f
+                secondaryX = w * 0.5f - spread * swap
+                secondaryY = cy
+                secondaryEnabled = when (runState) {
+                    RunState.PAUSED, RunState.FINISHED -> true
+                    RunState.RUNNING -> isLapSupported
+                    RunState.IDLE, RunState.PRESTART -> false
+                }
+
+                resetVisible = false
+                resetEnabled = false
+                resetR = 0f
+            }
+
+            ButtonLayoutMode.THREE_BUTTON -> {
+                val maxCenterByWidth = (w - 56f * d) / 6.2f
+                val centerR = min(min(40f * d, h * 0.34f), maxCenterByWidth).coerceAtLeast(20f * d)
+                val sideR = centerR * 0.80f
+                val minOffset = centerR + sideR + 12f * d
+                val maxOffset = (w * 0.5f) - sideR - 10f * d
+                val offset = min(w * 0.31f, 120f * d).coerceIn(min(minOffset, maxOffset), maxOf(minOffset, maxOffset))
+
+                primaryX = w * 0.5f
+                primaryY = cy
+                primaryR = centerR
+
+                resetVisible = true
+                resetX = w * 0.5f - offset * swap
+                resetY = cy
+                resetR = sideR
+                resetEnabled = (runState == RunState.PAUSED || runState == RunState.FINISHED)
+
+                secondaryVisible = true
+                secondaryX = w * 0.5f + offset * swap
+                secondaryY = cy
+                secondaryR = sideR
+                secondaryEnabled = isLapSupported && (runState == RunState.RUNNING || runState == RunState.PAUSED)
+            }
+
+            ButtonLayoutMode.FULLSCREEN_TAP -> {
+                val r = min(25f * d, h * 0.32f).coerceAtLeast(18f * d)
+                val sideEdge = (48f * d).coerceAtMost(w * 0.28f)
+                primaryR = 0f
+                // HW-70: Respect swapButtonsLeftRight in FULLSCREEN_TAP too
+                val lapOnRight = !settings.swapButtonsLeftRight
+                secondaryVisible = isLapSupported && (runState == RunState.RUNNING)
+                secondaryEnabled = secondaryVisible
+                secondaryX = if (lapOnRight) w - sideEdge else sideEdge
+                secondaryY = cy
+                secondaryR = r
+
+                resetVisible = (runState == RunState.PAUSED || runState == RunState.FINISHED)
+                resetEnabled = resetVisible
+                resetX = if (lapOnRight) sideEdge else w - sideEdge
+                resetY = cy
+                resetR = r
+            }
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
+        if (geometryDirty) updateGeometry(w, h)
 
         val accent = settings.activeAccentColor
         val primaryCol = settings.primaryTextColor
-        val cy = h * 0.5f
 
-        // Expanding dual-harmonic shockwave rings behind buttons
         drawShockwaves(canvas)
 
         when (settings.buttonLayoutMode) {
-            ButtonLayoutMode.FULLSCREEN_TAP -> drawFullscreenHintBar(canvas, w, h, primaryCol, accent)
-            ButtonLayoutMode.THREE_BUTTON -> drawThreeButtonLayout(canvas, w, cy, primaryCol, accent)
-            ButtonLayoutMode.DUAL_FIXED -> drawDualFixedLayout(canvas, w, cy, primaryCol, accent)
+            ButtonLayoutMode.FULLSCREEN_TAP -> drawFullscreenHintBar(canvas, primaryCol, accent)
+            ButtonLayoutMode.THREE_BUTTON -> drawThreeButtonLayout(canvas, primaryCol, accent)
+            ButtonLayoutMode.DUAL_FIXED -> drawDualFixedLayout(canvas, primaryCol, accent)
         }
     }
 
     private fun drawShockwaves(canvas: Canvas) {
+        val d = density
         for (i in waveActive.indices) {
             if (!waveActive[i]) continue
             val t = waveProgress[i]
             val ease = 1f - (1f - t) * (1f - t) * (1f - t)
-            val r1 = waveBaseR[i] * (1.02f + ease * 0.78f)
+            val expand = waveMaxExpand[i]
+            val r1 = waveBaseR[i] * (1.02f + ease * expand)
             val alpha1 = (1f - t) * (1f - t) * 0.72f
-            strokePaint.strokeWidth = (2.2f * (1f - t) + 0.4f) * density
+            strokePaint.strokeWidth = (2.2f * (1f - t) + 0.4f) * d
             strokePaint.color = withAlpha(waveColor[i], alpha1)
             canvas.drawCircle(waveX[i], waveY[i], r1, strokePaint)
 
-            // Secondary trailing harmonic ring
             if (t > 0.14f) {
                 val t2 = ((t - 0.14f) / 0.86f).coerceIn(0f, 1f)
                 val ease2 = 1f - (1f - t2) * (1f - t2)
-                val r2 = waveBaseR[i] * (1.0f + ease2 * 0.48f)
+                val r2 = waveBaseR[i] * (1.0f + ease2 * expand * 0.62f)
                 val alpha2 = (1f - t2) * 0.36f
-                strokePaint.strokeWidth = (1.1f * (1f - t2) + 0.3f) * density
+                strokePaint.strokeWidth = (1.1f * (1f - t2) + 0.3f) * d
                 strokePaint.color = withAlpha(waveColor[i], alpha2)
                 canvas.drawCircle(waveX[i], waveY[i], r2, strokePaint)
             }
         }
     }
 
-    /**
-     * 3a-A: Always displays the clean dual-button pair (STOP/START/RESUME & LAP/RESET).
-     */
-    private fun drawDualFixedLayout(
-        canvas: Canvas,
-        w: Float,
-        cy: Float,
-        primaryCol: Int,
-        accent: Int
-    ) {
-        val btnR = min(41f * density, height * 0.41f)
-        val spread = min(w * 0.24f, 94f * density)
-        val swap = if (settings.swapButtonsLeftRight) -1f else 1f
-
-        primaryR = btnR
-        primaryX = w * 0.5f + spread * swap
-        primaryY = cy
-
-        secondaryVisible = true
-        secondaryR = btnR * 0.90f
-        secondaryX = w * 0.5f - spread * swap
-        secondaryY = cy
-
-        resetVisible = false
-
-        // Secondary pusher: LAP (dim in IDLE, crisp in RUNNING) / RESET (in PAUSED)
+    private fun drawDualFixedLayout(canvas: Canvas, primaryCol: Int, accent: Int) {
+        val d = density
         val isResetRole = (runState == RunState.PAUSED || runState == RunState.FINISHED)
-        val secEnabled = (runState == RunState.RUNNING || runState == RunState.PAUSED || runState == RunState.FINISHED)
         val secLabel = if (isResetRole) "RESET" else "LAP"
         val rScaled = secondaryR * secondaryPressSpring.value
 
-        fillPaint.color = withAlpha(primaryCol, (if (secEnabled) 0.06f else 0.02f) + secondaryImpactGlow * 0.22f)
+        fillPaint.color = withAlpha(primaryCol, (if (secondaryEnabled) 0.06f else 0.02f) + secondaryImpactGlow * 0.22f)
         canvas.drawCircle(secondaryX, secondaryY, rScaled, fillPaint)
 
-        strokePaint.strokeWidth = (1.35f + secondaryImpactGlow * 1.1f) * density
-        strokePaint.color = withAlpha(primaryCol, (if (secEnabled) 0.58f else 0.20f) + secondaryImpactGlow * 0.40f)
+        strokePaint.strokeWidth = (1.35f + secondaryImpactGlow * 1.1f) * d
+        strokePaint.color = withAlpha(primaryCol, (if (secondaryEnabled) 0.58f else 0.18f) + secondaryImpactGlow * 0.40f)
         canvas.drawCircle(secondaryX, secondaryY, rScaled, strokePaint)
 
-        textPaint.textSize = 11.5f * density
-        textPaint.color = withAlpha(primaryCol, if (secEnabled) 0.94f else 0.34f)
-        drawCenteredText(canvas, secLabel, secondaryX, secondaryY)
+        textPaint.color = withAlpha(primaryCol, if (secondaryEnabled) 0.94f else 0.28f)
+        drawFittedCenteredText(canvas, secLabel, secondaryX, secondaryY, secondaryR * 1.56f, 11.5f * d)
 
-        // Primary pusher: START / STOP / RESUME / RESET
         val priLabel = when (runState) {
-            RunState.IDLE -> "START"
-            RunState.PRESTART -> "STOP"
-            RunState.RUNNING -> "STOP"
+            RunState.IDLE, RunState.FINISHED -> "START"
+            RunState.PRESTART, RunState.RUNNING -> "STOP"
             RunState.PAUSED -> "RESUME"
-            RunState.FINISHED -> "START"
         }
         drawPrimaryPusherCircle(canvas, primaryX, primaryY, primaryR * primaryPressSpring.value, priLabel, accent)
     }
 
-    private fun drawThreeButtonLayout(
-        canvas: Canvas,
-        w: Float,
-        cy: Float,
-        primaryCol: Int,
-        accent: Int
-    ) {
-        val centerR = min(41f * density, height * 0.41f)
-        val sideR = centerR * 0.80f
-        val offset = min(w * 0.31f, 120f * density)
-        val swap = if (settings.swapButtonsLeftRight) -1f else 1f
-
-        primaryX = w * 0.5f
-        primaryY = cy
-        primaryR = centerR
-
-        resetVisible = true
-        resetX = w * 0.5f - offset * swap
-        resetY = cy
-        resetR = sideR
-
-        secondaryVisible = true
-        secondaryX = w * 0.5f + offset * swap
-        secondaryY = cy
-        secondaryR = sideR
-
-        val resetEnabled = (runState == RunState.PAUSED || runState == RunState.FINISHED)
+    private fun drawThreeButtonLayout(canvas: Canvas, primaryCol: Int, accent: Int) {
+        val d = density
         val rr = resetR * resetPressSpring.value
         fillPaint.color = withAlpha(primaryCol, (if (resetEnabled) 0.06f else 0.02f) + resetImpactGlow * 0.20f)
         canvas.drawCircle(resetX, resetY, rr, fillPaint)
-        strokePaint.strokeWidth = (1.25f + resetImpactGlow * 1.0f) * density
+        strokePaint.strokeWidth = (1.25f + resetImpactGlow * 1.0f) * d
         strokePaint.color = withAlpha(primaryCol, if (resetEnabled) 0.52f else 0.16f)
         canvas.drawCircle(resetX, resetY, rr, strokePaint)
-        textPaint.textSize = 10.5f * density
         textPaint.color = withAlpha(primaryCol, if (resetEnabled) 0.90f else 0.25f)
-        drawCenteredText(canvas, "RESET", resetX, resetY)
+        drawFittedCenteredText(canvas, "RESET", resetX, resetY, resetR * 1.56f, 10.5f * d)
 
-        val lapEnabled = (runState == RunState.RUNNING || runState == RunState.PAUSED)
         val sr = secondaryR * secondaryPressSpring.value
-        fillPaint.color = withAlpha(primaryCol, (if (lapEnabled) 0.06f else 0.02f) + secondaryImpactGlow * 0.22f)
+        fillPaint.color = withAlpha(primaryCol, (if (secondaryEnabled) 0.06f else 0.02f) + secondaryImpactGlow * 0.22f)
         canvas.drawCircle(secondaryX, secondaryY, sr, fillPaint)
-        strokePaint.strokeWidth = (1.25f + secondaryImpactGlow * 1.0f) * density
-        strokePaint.color = withAlpha(primaryCol, if (lapEnabled) 0.58f else 0.16f)
+        strokePaint.strokeWidth = (1.25f + secondaryImpactGlow * 1.0f) * d
+        strokePaint.color = withAlpha(primaryCol, if (secondaryEnabled) 0.58f else 0.16f)
         canvas.drawCircle(secondaryX, secondaryY, sr, strokePaint)
-        textPaint.textSize = 10.5f * density
-        textPaint.color = withAlpha(primaryCol, if (lapEnabled) 0.94f else 0.25f)
-        drawCenteredText(canvas, "LAP", secondaryX, secondaryY)
+        textPaint.color = withAlpha(primaryCol, if (secondaryEnabled) 0.94f else 0.25f)
+        drawFittedCenteredText(canvas, "LAP", secondaryX, secondaryY, secondaryR * 1.56f, 10.5f * d)
 
         val priLabel = when (runState) {
-            RunState.IDLE -> "START"
+            RunState.IDLE, RunState.FINISHED -> "START"
             RunState.PRESTART, RunState.RUNNING -> "STOP"
             RunState.PAUSED -> "RESUME"
-            RunState.FINISHED -> "START"
         }
         drawPrimaryPusherCircle(canvas, primaryX, primaryY, primaryR * primaryPressSpring.value, priLabel, accent)
     }
 
-    private fun drawFullscreenHintBar(
-        canvas: Canvas,
-        w: Float,
-        h: Float,
-        primaryCol: Int,
-        accent: Int
-    ) {
-        val cy = h * 0.5f
-        val r = 25f * density
-        primaryR = 0f
-        secondaryVisible = (runState == RunState.RUNNING)
-        secondaryX = w - 46f * density
-        secondaryY = cy
-        secondaryR = r
-        resetVisible = (runState == RunState.PAUSED || runState == RunState.FINISHED)
-        resetX = 46f * density
-        resetY = cy
-        resetR = r
-
+    private fun drawFullscreenHintBar(canvas: Canvas, primaryCol: Int, accent: Int) {
+        val d = density
+        val readableAccent = ensureReadableAgainstBg(accent, settings.backgroundColor, primaryCol)
         if (secondaryVisible) {
-            fillPaint.color = withAlpha(accent, secondaryImpactGlow * 0.28f)
+            fillPaint.color = withAlpha(readableAccent, secondaryImpactGlow * 0.28f)
             canvas.drawCircle(secondaryX, secondaryY, secondaryR * secondaryPressSpring.value, fillPaint)
-            strokePaint.strokeWidth = 1.3f * density
-            strokePaint.color = withAlpha(accent, 0.78f)
+            strokePaint.strokeWidth = 1.3f * d
+            strokePaint.color = withAlpha(readableAccent, 0.78f)
             canvas.drawCircle(secondaryX, secondaryY, secondaryR * secondaryPressSpring.value, strokePaint)
-            textPaint.textSize = 10.5f * density
-            textPaint.color = accent
-            drawCenteredText(canvas, "LAP", secondaryX, secondaryY)
+            textPaint.color = readableAccent
+            drawFittedCenteredText(canvas, "LAP", secondaryX, secondaryY, secondaryR * 1.56f, 10.5f * d)
         }
         if (resetVisible) {
             fillPaint.color = withAlpha(primaryCol, resetImpactGlow * 0.22f)
             canvas.drawCircle(resetX, resetY, resetR * resetPressSpring.value, fillPaint)
-            strokePaint.strokeWidth = 1.3f * density
+            strokePaint.strokeWidth = 1.3f * d
             strokePaint.color = withAlpha(primaryCol, 0.55f)
             canvas.drawCircle(resetX, resetY, resetR * resetPressSpring.value, strokePaint)
-            textPaint.textSize = 10.5f * density
             textPaint.color = primaryCol
-            drawCenteredText(canvas, "RST", resetX, resetY)
+            drawFittedCenteredText(canvas, "RST", resetX, resetY, resetR * 1.56f, 10.5f * d)
         }
     }
 
@@ -369,83 +469,153 @@ class TactilePusherView(
         label: String,
         accent: Int
     ) {
+        val d = density
         val fillRatio = activeFillSpring.value.coerceIn(0f, 1f)
-        val bezelGap = (1.6f + 3.4f * primaryBezelSpring.value) * density
+        val outlineRatio = 1f - fillRatio
+        val bezelGap = (1.6f + 3.4f * primaryBezelSpring.value) * d
+        val readableAccent = ensureReadableAgainstBg(accent, settings.backgroundColor, settings.primaryTextColor)
 
-        // Mechanical outer bezel contracts tightly around the pusher while pressed
-        strokePaint.strokeWidth = (1.25f + primaryImpactGlow * 1.3f) * density
-        strokePaint.color = withAlpha(accent, (0.36f + (1f - fillRatio) * 0.52f + primaryImpactGlow * 0.35f).coerceAtMost(1f))
+        // Outer mechanical bezel contracts tightly on press
+        strokePaint.strokeWidth = (1.25f + primaryImpactGlow * 1.3f) * d
+        strokePaint.color = withAlpha(readableAccent, (0.36f + outlineRatio * 0.52f + primaryImpactGlow * 0.35f).coerceAtMost(1f))
         canvas.drawCircle(cx, cy, r + bezelGap, strokePaint)
 
-        // Core circle fill
-        if (fillRatio > 0.02f) {
+        // Core solid fill
+        if (fillRatio > 0.005f) {
             fillPaint.color = withAlpha(accent, fillRatio)
             canvas.drawCircle(cx, cy, r, fillPaint)
         }
-        if (fillRatio < 0.98f) {
-            fillPaint.color = withAlpha(accent, (1f - fillRatio) * 0.14f + primaryImpactGlow * 0.25f)
+
+        // Smooth continuous outline cross-fade (HW-70: eliminates abrupt pop at 0.98f)
+        if (outlineRatio > 0.005f) {
+            fillPaint.color = withAlpha(readableAccent, outlineRatio * 0.14f + primaryImpactGlow * 0.25f)
             canvas.drawCircle(cx, cy, r, fillPaint)
-            strokePaint.strokeWidth = (1.9f + primaryImpactGlow * 1.1f) * density
-            strokePaint.color = withAlpha(accent, 1f - fillRatio * 0.35f)
+            strokePaint.strokeWidth = (1.9f + primaryImpactGlow * 1.1f) * d
+            strokePaint.color = withAlpha(readableAccent, outlineRatio)
             canvas.drawCircle(cx, cy, r, strokePaint)
         }
 
-        // Crisp white surface impact flash on press
         if (primaryImpactGlow > 0.02f) {
             fillPaint.color = withAlpha(Color.WHITE, primaryImpactGlow * 0.26f)
             canvas.drawCircle(cx, cy, r, fillPaint)
         }
 
-        val solidTextCol = if (isColorLight(accent)) Color.BLACK else Color.WHITE
-        textPaint.textSize = 11.5f * density
-        textPaint.color = if (fillRatio > 0.5f) solidTextCol else accent
-        drawCenteredText(canvas, label, cx, cy)
+        // HW-70: True WCAG 2.1 contrast selection for solid & outline button labels
+        val solidTextCol = bestContrastTextOn(accent)
+        textPaint.color = if (fillRatio > 0.5f) solidTextCol else readableAccent
+        drawFittedCenteredText(canvas, label, cx, cy, r * 1.62f, 11.5f * d)
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        // TalkBack / accessibility single-action activation toggles primary start/stop
+        val now = SystemClock.elapsedRealtimeNanos()
+        callbacks?.onPrimaryToggle(now, 0f)
+        return true
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val (exactNanos, lagMs) = computeHardwareCompensatedTiming(event)
+        if (geometryDirty && width > 0 && height > 0) {
+            updateGeometry(width.toFloat(), height.toFloat())
+        }
+        val action = event.actionMasked
 
-        when (event.actionMasked) {
+        when (action) {
             MotionEvent.ACTION_DOWN -> {
                 val hit = hitTest(event.x, event.y)
                 if (hit == HitTarget.NONE) return false
+                computeHardwareCompensatedTimingScratch(event)
+                activePointerId = event.getPointerId(0)
                 activeDownTarget = hit
                 triggerPressVisuals(hit)
                 onNeedAnimationFrame?.invoke()
-
                 if (settings.touchTriggerMode == TouchTriggerMode.ACTION_DOWN_ZERO_LATENCY) {
-                    fireHitAction(hit, exactNanos, lagMs)
+                    fireHitAction(hit, scratchExactNanos, scratchLagMs)
                 }
                 invalidate()
                 return true
             }
-            MotionEvent.ACTION_UP -> {
-                val target = activeDownTarget
-                releasePressVisuals()
-                activeDownTarget = HitTarget.NONE
-                onNeedAnimationFrame?.invoke()
-                if (target != HitTarget.NONE) {
-                    if (settings.touchTriggerMode == TouchTriggerMode.ACTION_UP_STANDARD) {
-                        if (hitTest(event.x, event.y) == target) {
-                            fireHitAction(target, exactNanos, lagMs)
-                        }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // HW-63: Ignore secondary fingers while tracking active pointer
+                return activePointerId != MotionEvent.INVALID_POINTER_ID
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (activePointerId == MotionEvent.INVALID_POINTER_ID) return false
+                val idx = event.findPointerIndex(activePointerId)
+                if (idx < 0) return false
+                if (settings.touchTriggerMode == TouchTriggerMode.ACTION_UP_STANDARD) {
+                    val stillOver = hitTest(event.getX(idx), event.getY(idx)) == activeDownTarget
+                    if (!stillOver) {
+                        releasePressVisuals()
+                        onNeedAnimationFrame?.invoke()
+                        invalidate()
                     } else {
-                        // Stage-2 physical spring-return haptic when lifting finger off pusher
-                        callbacks?.onPusherReleased()
+                        setPressedTargetSpring(activeDownTarget)
+                        onNeedAnimationFrame?.invoke()
+                        invalidate()
                     }
                 }
-                invalidate()
                 return true
             }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                val idx = event.actionIndex
+                if (event.getPointerId(idx) == activePointerId) {
+                    handleTrackedPointerUp(event, idx)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                val idx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                } else 0
+                handleTrackedPointerUp(event, idx)
+                return true
+            }
+
             MotionEvent.ACTION_CANCEL -> {
-                releasePressVisuals()
-                activeDownTarget = HitTarget.NONE
-                onNeedAnimationFrame?.invoke()
-                invalidate()
+                cancelActiveTouchState()
                 return true
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    private fun handleTrackedPointerUp(event: MotionEvent, pointerIndex: Int) {
+        val target = activeDownTarget
+        releasePressVisuals()
+        activeDownTarget = HitTarget.NONE
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        onNeedAnimationFrame?.invoke()
+
+        if (target != HitTarget.NONE) {
+            if (settings.touchTriggerMode == TouchTriggerMode.ACTION_UP_STANDARD) {
+                val ux = event.getX(pointerIndex)
+                val uy = event.getY(pointerIndex)
+                if (hitTest(ux, uy) == target) {
+                    computeHardwareCompensatedTimingScratch(event)
+                    fireHitAction(target, scratchExactNanos, scratchLagMs)
+                }
+            } else {
+                callbacks?.onPusherReleased()
+            }
+        }
+        invalidate()
+    }
+
+    private fun setPressedTargetSpring(hit: HitTarget) {
+        when (hit) {
+            HitTarget.PRIMARY -> {
+                primaryPressSpring.target = 0.85f
+                primaryBezelSpring.target = 0.15f
+            }
+            HitTarget.SECONDARY -> secondaryPressSpring.target = 0.86f
+            HitTarget.RESET -> resetPressSpring.target = 0.86f
+            HitTarget.NONE -> {}
+        }
     }
 
     private fun triggerPressVisuals(hit: HitTarget) {
@@ -482,18 +652,36 @@ class TactilePusherView(
         primaryBezelSpring.target = 1f
     }
 
+    /**
+     * HW-64 & HW-66: Picks the NEAREST enabled target within touch slop; rejects disabled pushers.
+     */
     private fun hitTest(x: Float, y: Float): HitTarget {
-        val slop = 16f * density
-        if (primaryR > 0f && hypot(x - primaryX, y - primaryY) <= primaryR + slop) {
-            return HitTarget.PRIMARY
+        val slop = 14f * density
+        var bestTarget = HitTarget.NONE
+        var bestDist = Float.MAX_VALUE
+
+        if (primaryR > 0f) {
+            val dist = hypot(x - primaryX, y - primaryY)
+            if (dist <= primaryR + slop && dist < bestDist) {
+                bestDist = dist
+                bestTarget = HitTarget.PRIMARY
+            }
         }
-        if (secondaryVisible && hypot(x - secondaryX, y - secondaryY) <= secondaryR + slop) {
-            return HitTarget.SECONDARY
+        if (secondaryVisible && secondaryEnabled && secondaryR > 0f) {
+            val dist = hypot(x - secondaryX, y - secondaryY)
+            if (dist <= secondaryR + slop && dist < bestDist) {
+                bestDist = dist
+                bestTarget = HitTarget.SECONDARY
+            }
         }
-        if (resetVisible && hypot(x - resetX, y - resetY) <= resetR + slop) {
-            return HitTarget.RESET
+        if (resetVisible && resetEnabled && resetR > 0f) {
+            val dist = hypot(x - resetX, y - resetY)
+            if (dist <= resetR + slop && dist < bestDist) {
+                bestDist = dist
+                bestTarget = HitTarget.RESET
+            }
         }
-        return HitTarget.NONE
+        return bestTarget
     }
 
     private fun fireHitAction(hit: HitTarget, exactNanos: Long, lagMs: Float) {
@@ -514,19 +702,37 @@ class TactilePusherView(
         }
     }
 
-    private fun drawCenteredText(canvas: Canvas, text: String, cx: Float, cy: Float) {
-        val fm = textPaint.fontMetrics
-        canvas.drawText(text, cx, cy - (fm.ascent + fm.descent) * 0.5f, textPaint)
+    /**
+     * HW-69 & HW-71: Zero-allocation FontMetrics + auto-scaled text size so "RESUME" never overflows narrow pushers.
+     */
+    private fun drawFittedCenteredText(
+        canvas: Canvas,
+        text: String,
+        cx: Float,
+        cy: Float,
+        maxTextW: Float,
+        desiredSizePx: Float
+    ) {
+        textPaint.textSize = desiredSizePx
+        val measured = textPaint.measureText(text)
+        if (measured > maxTextW && measured > 1f) {
+            textPaint.textSize = (desiredSizePx * (maxTextW / measured)).coerceAtLeast(8f * density)
+        }
+        textPaint.getFontMetrics(reusableFm)
+        canvas.drawText(text, cx, cy - (reusableFm.ascent + reusableFm.descent) * 0.5f, textPaint)
+    }
+
+    private fun computeHardwareCompensatedTimingScratch(event: MotionEvent) {
+        val nowElapsed = SystemClock.elapsedRealtimeNanos()
+        val nowUptime = SystemClock.uptimeNanos()
+        val lagNanos = (nowUptime - event.eventTimeNanos).coerceIn(0L, 50_000_000L)
+        scratchExactNanos = nowElapsed - lagNanos
+        scratchLagMs = lagNanos / 1_000_000f
     }
 
     private fun withAlpha(color: Int, alpha: Float): Int {
         val a = (alpha.coerceIn(0f, 1f) * 255f).roundToInt()
         return (a shl 24) or (color and 0x00FFFFFF)
-    }
-
-    private fun isColorLight(color: Int): Boolean {
-        val lum = 0.299 * Color.red(color) + 0.587 * Color.green(color) + 0.114 * Color.blue(color)
-        return lum > 158.0
     }
 
     companion object {
@@ -535,6 +741,30 @@ class TactilePusherView(
             val nowUptime = SystemClock.uptimeNanos()
             val lagNanos = (nowUptime - event.eventTimeNanos).coerceIn(0L, 50_000_000L)
             return (nowElapsed - lagNanos) to (lagNanos / 1_000_000f)
+        }
+
+        fun relativeLuminance(color: Int): Double {
+            fun lin(c: Int): Double {
+                val s = c / 255.0
+                return if (s <= 0.04045) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)
+            }
+            return 0.2126 * lin(Color.red(color)) + 0.7152 * lin(Color.green(color)) + 0.0722 * lin(Color.blue(color))
+        }
+
+        fun contrastRatio(c1: Int, c2: Int): Double {
+            val l1 = relativeLuminance(c1)
+            val l2 = relativeLuminance(c2)
+            val hi = maxOf(l1, l2)
+            val lo = minOf(l1, l2)
+            return (hi + 0.05) / (lo + 0.05)
+        }
+
+        fun bestContrastTextOn(bg: Int): Int {
+            return if (contrastRatio(bg, Color.BLACK) >= contrastRatio(bg, Color.WHITE)) Color.BLACK else Color.WHITE
+        }
+
+        fun ensureReadableAgainstBg(color: Int, bg: Int, fallback: Int): Int {
+            return if (contrastRatio(color, bg) >= 2.6) color else fallback
         }
     }
 }

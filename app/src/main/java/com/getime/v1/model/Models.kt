@@ -87,7 +87,7 @@ data class LapRecord(
     val lapNanos: Long,
     val deltaFromPrevNanos: Long?,
     val note: String = "",
-    val recordedEpochMillis: Long = System.currentTimeMillis()
+    val recordedEpochMillis: Long = 0L
 )
 
 data class SessionRecord(
@@ -101,14 +101,28 @@ data class SessionRecord(
     val distanceMeters: Double = 0.0,
     val lapCount: Int = 0,
     val laps: List<LapRecord> = emptyList()
-)
+) {
+    val effectiveLapCount: Int
+        get() = if (laps.isNotEmpty()) laps.size else lapCount.coerceAtLeast(0)
+}
 
 data class IntervalConfig(
     val workSeconds: Int = 45,
     val restSeconds: Int = 15,
     val totalSets: Int = 8, // 0 = unlimited
     val autoContinue: Boolean = true
-)
+) {
+    fun sanitized(): IntervalConfig = copy(
+        workSeconds = workSeconds.coerceIn(1, MAX_INTERVAL_PHASE_SECONDS),
+        restSeconds = restSeconds.coerceIn(0, MAX_INTERVAL_PHASE_SECONDS),
+        totalSets = totalSets.coerceIn(0, MAX_INTERVAL_SETS)
+    )
+
+    companion object {
+        const val MAX_INTERVAL_PHASE_SECONDS = 86_400
+        const val MAX_INTERVAL_SETS = 9_999
+    }
+}
 
 data class MilestoneConfig(
     val enabled: Boolean = false,
@@ -116,7 +130,19 @@ data class MilestoneConfig(
     val customSecondsList: List<Int> = emptyList(),
     val visualFlash: Boolean = true,
     val hapticPulse: Boolean = true
-)
+) {
+    fun sanitized(): MilestoneConfig = copy(
+        intervalSeconds = intervalSeconds.coerceIn(0, MAX_MILESTONE_SECONDS),
+        customSecondsList = customSecondsList
+            .filter { it in 1..MAX_MILESTONE_SECONDS }
+            .distinct()
+            .sorted()
+    )
+
+    companion object {
+        const val MAX_MILESTONE_SECONDS = 86_400 * 30 // 30 days
+    }
+}
 
 data class AppSettings(
     // Visual & Typography
@@ -173,10 +199,59 @@ data class AppSettings(
     val showPerfHud: Boolean = false,
     val floatingPillAlpha: Float = 0.88f,
     val floatingPillScale: Float = 1.0f,
+    val floatingPillXFraction: Float = -1f, // < 0 means default position
+    val floatingPillYFraction: Float = -1f,
 
     // Analysis helper
     val lastDistanceMeters: Double = 0.0
 ) {
     val activeAccentColor: Int
-        get() = if (accentPreset == AccentPreset.CUSTOM) customAccentColor else accentPreset.colorInt
+        get() = (if (accentPreset == AccentPreset.CUSTOM) customAccentColor else accentPreset.colorInt) or OPAQUE_ALPHA_MASK
+
+    fun sanitized(): AppSettings = copy(
+        customAccentColor = customAccentColor or OPAQUE_ALPHA_MASK,
+        backgroundColor = backgroundColor or OPAQUE_ALPHA_MASK,
+        primaryTextColor = primaryTextColor or OPAQUE_ALPHA_MASK,
+        secondaryTextAlpha = sanitizeFloat(secondaryTextAlpha, 0.52f, 0.15f, 1.0f),
+        fontWeight = fontWeight.coerceIn(100, 900),
+        letterSpacingEm = sanitizeFloat(letterSpacingEm, -0.02f, -0.08f, 0.14f),
+        timeScale = sanitizeFloat(timeScale, 1.0f, 0.65f, 1.45f),
+        decimalScaleRatio = sanitizeFloat(decimalScaleRatio, 0.44f, 0.25f, 0.90f),
+        bottomThumbOffsetDp = bottomThumbOffsetDp.coerceIn(-24, 72),
+        hapticIntensity = sanitizeFloat(hapticIntensity, 0.90f, 0f, 1f),
+        milestone = milestone.sanitized(),
+        startOffsetSeconds = startOffsetSeconds.coerceIn(0L, MAX_DURATION_SECONDS),
+        prestartSeconds = prestartSeconds.coerceIn(0, 15),
+        timerDurationSeconds = timerDurationSeconds.coerceIn(1L, MAX_DURATION_SECONDS),
+        intervalConfig = intervalConfig.sanitized(),
+        autoDimAfterSeconds = autoDimAfterSeconds.coerceIn(0, MAX_AUTO_DIM_SECONDS),
+        floatingPillAlpha = sanitizeFloat(floatingPillAlpha, 0.88f, 0.30f, 1.0f),
+        floatingPillScale = sanitizeFloat(floatingPillScale, 1.0f, 0.75f, 1.45f),
+        floatingPillXFraction = if (floatingPillXFraction.isFinite() && floatingPillXFraction >= 0f) {
+            floatingPillXFraction.coerceIn(0f, 1f)
+        } else {
+            -1f
+        },
+        floatingPillYFraction = if (floatingPillYFraction.isFinite() && floatingPillYFraction >= 0f) {
+            floatingPillYFraction.coerceIn(0f, 1f)
+        } else {
+            -1f
+        },
+        lastDistanceMeters = if (lastDistanceMeters.isFinite() && lastDistanceMeters >= 0.0) {
+            lastDistanceMeters.coerceAtMost(MAX_DISTANCE_METERS)
+        } else {
+            0.0
+        }
+    )
+
+    companion object {
+        const val OPAQUE_ALPHA_MASK = 0xFF000000.toInt()
+        const val MAX_DURATION_SECONDS = 31_536_000L // 365 days (safe << Long.MAX_VALUE / 1e9)
+        const val MAX_AUTO_DIM_SECONDS = 3_600
+        const val MAX_DISTANCE_METERS = 1_000_000_000.0
+
+        private fun sanitizeFloat(value: Float, fallback: Float, min: Float, max: Float): Float {
+            return if (value.isFinite()) value.coerceIn(min, max) else fallback
+        }
+    }
 }

@@ -1,16 +1,20 @@
 package com.getime.v1
 
+import com.getime.v1.data.HistoryDatabase
 import com.getime.v1.engine.ChronoEngine
 import com.getime.v1.engine.ChronoEvent
 import com.getime.v1.engine.ChronoListener
+import com.getime.v1.engine.ChronoRenderSnapshot
 import com.getime.v1.engine.ChronoSnapshot
 import com.getime.v1.engine.LapAnalyzer
 import com.getime.v1.model.*
+import com.getime.v1.ui.view.SpringValue
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 class ChronoEngineTest {
 
@@ -33,14 +37,16 @@ class ChronoEngineTest {
         val snap = engine.tick(clock)
         assertEquals(elapsed, snap.totalElapsedNanos)
 
-        // Verify zero-allocation TimeCharBuffer matches String formatter identically
+        // Verify zero-allocation TimeCharBuffer matches String formatter identically (CORE-53)
         val buf = TimeCharBuffer()
         TimeFormatter.formatInto(snap.displayNanos, PrecisionMode.MILLISECONDS, HourDisplayMode.AUTO, buf)
         assertEquals("250:12:34", String(buf.mainChars, 0, buf.mainLen))
         assertEquals(".567", String(buf.fracChars, 0, buf.fracLen))
 
         TimeFormatter.formatInto(snap.displayNanos, PrecisionMode.MICROSECONDS, HourDisplayMode.DAYS_AND_HOURS, buf)
-        assertEquals("10D", String(buf.daysChars, 0, buf.daysLen))
+        val fmt = TimeFormatter.format(snap.displayNanos, PrecisionMode.MICROSECONDS, HourDisplayMode.DAYS_AND_HOURS)
+        assertEquals("10d", String(buf.daysChars, 0, buf.daysLen))
+        assertEquals(fmt.daysPart, String(buf.daysChars, 0, buf.daysLen))
         assertEquals("10:12:34", String(buf.mainChars, 0, buf.mainLen))
         assertEquals(".567890", String(buf.fracChars, 0, buf.fracLen))
     }
@@ -53,7 +59,6 @@ class ChronoEngineTest {
             elapsedNanosClock = { clock }
         )
 
-        // BUG-14 regression: IDLE clean state reset must return false (no redundant work)
         assertFalse(engine.reset(clock))
 
         engine.start(0L)
@@ -87,7 +92,6 @@ class ChronoEngineTest {
                         clock += 1_000_000L
                         val snap = engine.tick(clock)
                         if (i % 20 == 0) engine.recordLap(clock)
-                        // Ensure zero-copy immutable snapshot never throws CME on iteration
                         for (lap in snap.laps) {
                             if (lap.index <= 0) errors.incrementAndGet()
                         }
@@ -110,7 +114,7 @@ class ChronoEngineTest {
     fun intervalO1CatchUpAfterMultiDayBackgroundGap_Bug06() {
         var clock = 0L
         val settings = AppSettings(
-            intervalConfig = IntervalConfig(workSeconds = 40, restSeconds = 20, totalSets = 0) // 60s cycle, infinite sets
+            intervalConfig = IntervalConfig(workSeconds = 40, restSeconds = 20, totalSets = 0)
         )
         val engine = ChronoEngine(
             settingsProvider = { settings },
@@ -119,7 +123,6 @@ class ChronoEngineTest {
         engine.setMode(AppMode.INTERVAL, clock)
         engine.start(clock)
 
-        // Jump forward by 5,000 cycles (300,000s) + 45s (into REST of set 5001)
         clock += (5000L * 60L + 45L) * TimeFormatter.NANOS_PER_SECOND
         val snap = engine.tick(clock)
 
@@ -167,15 +170,21 @@ class ChronoEngineTest {
         clock = 12L * TimeFormatter.NANOS_PER_SECOND
         engine.pause(clock)
 
-        // BUG-16: duplicate paused lap at identical split must be rejected
+        // Duplicate paused lap at identical split must be rejected
         assertNotNull(engine.recordLap(clock))
         assertNull(engine.recordLap(clock))
 
-        // BUG-15: cannot subtract stopwatch below latest lap split (12s)
+        // Already at latest lap split (12s): subtracting returns false and stays clamped at 12s
+        assertFalse(engine.adjustTimeNanos(-60L * TimeFormatter.NANOS_PER_SECOND, clock))
+        assertEquals(12L * TimeFormatter.NANOS_PER_SECOND, engine.snapshot(clock).totalElapsedNanos)
+
+        // Add +5s then subtract -60s: clamps strictly to latest lap split (12s) and returns true
+        assertTrue(engine.adjustTimeNanos(5L * TimeFormatter.NANOS_PER_SECOND, clock))
+        assertEquals(17L * TimeFormatter.NANOS_PER_SECOND, engine.snapshot(clock).totalElapsedNanos)
         assertTrue(engine.adjustTimeNanos(-60L * TimeFormatter.NANOS_PER_SECOND, clock))
         assertEquals(12L * TimeFormatter.NANOS_PER_SECOND, engine.snapshot(clock).totalElapsedNanos)
 
-        // BUG-15: Timer +10s consistently adds 10s to remaining time
+        // Timer +10s consistently adds 10s to remaining time
         engine.setMode(AppMode.TIMER, clock)
         engine.start(clock)
         clock += 20L * TimeFormatter.NANOS_PER_SECOND
@@ -202,7 +211,6 @@ class ChronoEngineTest {
         assertEquals("4:00 /km", TimeFormatter.formatPacePerKm(240L * TimeFormatter.NANOS_PER_SECOND, 1000.0))
         assertEquals("15.00 km/h", TimeFormatter.formatSpeedKmh(240L * TimeFormatter.NANOS_PER_SECOND, 1000.0))
 
-        // BUG-29 guard: extreme Long.MIN_VALUE must never throw or produce NaN
         val buf = TimeCharBuffer()
         TimeFormatter.formatInto(Long.MIN_VALUE, PrecisionMode.MILLISECONDS, HourDisplayMode.AUTO, buf)
         assertTrue(buf.mainLen > 0)
@@ -214,5 +222,259 @@ class ChronoEngineTest {
         val md = LapAnalyzer.formatForClipboard("Run", 30_000_000_000L, 0L, laps, 1000.0, PrecisionMode.MILLISECONDS, CopyFormat.MARKDOWN)
         assertTrue(md.contains("| # | Lap | Split | Δ Prev | Note |"))
         assertTrue(md.contains("**BEST**"))
+    }
+
+    // --- v2.1.0 Mega Audit Regression Tests ---
+
+    @Test
+    fun timerOvertimeExactZeroAndMidOvertimeDisableAndFinishedRestart_Core08_10_11_12() {
+        var clock = 10_000_000_000L
+        var settings = AppSettings(timerDurationSeconds = 10L, timerAllowOvertime = true)
+        val engine = ChronoEngine(
+            settingsProvider = { settings },
+            elapsedNanosClock = { clock }
+        )
+        engine.setMode(AppMode.TIMER, clock)
+        engine.start(clock)
+
+        // CORE-10 & OS-41: At exact remaining == 0L with overtime enabled, isOvertime MUST be true
+        clock += 10L * TimeFormatter.NANOS_PER_SECOND
+        val exactZeroSnap = engine.tick(clock)
+        assertTrue("Exact 0L overtime crossing must report isOvertime=true", exactZeroSnap.isOvertime)
+        assertEquals(RunState.RUNNING, exactZeroSnap.state)
+
+        // Advance 5s into overtime
+        clock += 5L * TimeFormatter.NANOS_PER_SECOND
+        val overSnap = engine.tick(clock)
+        assertEquals(-5L * TimeFormatter.NANOS_PER_SECOND, overSnap.displayNanos)
+
+        // CORE-11: Disabling timerAllowOvertime while already in overtime must immediately finish cleanly
+        settings = settings.copy(timerAllowOvertime = false)
+        engine.onSettingsChanged(settings, clock)
+        val finSnap = engine.snapshot(clock)
+        assertEquals(RunState.FINISHED, finSnap.state)
+        assertFalse(finSnap.isOvertime)
+        assertEquals(0L, finSnap.displayNanos)
+
+        // CORE-08: Calling start() in FINISHED must cleanly restart from 10s, NOT resume in broken state
+        clock += 2L * TimeFormatter.NANOS_PER_SECOND
+        engine.start(clock)
+        val restarted = engine.snapshot(clock)
+        assertEquals(RunState.RUNNING, restarted.state)
+        assertEquals(10L * TimeFormatter.NANOS_PER_SECOND, restarted.displayNanos)
+        assertEquals(0L, restarted.downtimeNanos)
+    }
+
+    @Test
+    fun intervalFinishedOvershootSubtractionAndAutoContinueFalseAndTotalSetsReduction_Core18_19_20() {
+        var clock = 1_000_000_000L
+        var settings = AppSettings(
+            intervalConfig = IntervalConfig(workSeconds = 10, restSeconds = 5, totalSets = 2, autoContinue = true)
+        )
+        val engine = ChronoEngine(
+            settingsProvider = { settings },
+            elapsedNanosClock = { clock }
+        )
+        engine.setMode(AppMode.INTERVAL, clock)
+        engine.start(clock)
+
+        // CORE-18: Sleep for 3 hours past a 30s total interval — totalElapsedNanos must be exact 30s, not 3h!
+        clock += 3L * TimeFormatter.NANOS_PER_HOUR
+        val finSnap = engine.tick(clock)
+        assertEquals(RunState.FINISHED, finSnap.state)
+        assertEquals(30L * TimeFormatter.NANOS_PER_SECOND, finSnap.totalElapsedNanos)
+
+        // CORE-19: autoContinue == false pauses cleanly at start of REST phase
+        settings = AppSettings(
+            intervalConfig = IntervalConfig(workSeconds = 10, restSeconds = 5, totalSets = 3, autoContinue = false)
+        )
+        engine.reset(clock, force = true)
+        engine.start(clock)
+        clock += 14L * TimeFormatter.NANOS_PER_SECOND // 4s past WORK end
+        val pausedAtRest = engine.tick(clock)
+        assertEquals(RunState.PAUSED, pausedAtRest.state)
+        assertEquals(IntervalPhase.REST, pausedAtRest.intervalPhase)
+        assertEquals(5L * TimeFormatter.NANOS_PER_SECOND, pausedAtRest.displayNanos)
+        assertEquals(10L * TimeFormatter.NANOS_PER_SECOND, pausedAtRest.totalElapsedNanos)
+
+        // CORE-20: Reducing totalSets below intervalCurrentSet while running finishes cleanly
+        settings = AppSettings(
+            intervalConfig = IntervalConfig(workSeconds = 10, restSeconds = 0, totalSets = 5, autoContinue = true)
+        )
+        engine.reset(clock, force = true)
+        engine.start(clock)
+        clock += 25L * TimeFormatter.NANOS_PER_SECOND // Set 3
+        assertEquals(3, engine.tick(clock).intervalCurrentSet)
+        settings = settings.copy(intervalConfig = settings.intervalConfig.copy(totalSets = 2))
+        engine.onSettingsChanged(settings, clock)
+        assertEquals(RunState.FINISHED, engine.snapshot(clock).state)
+    }
+
+    @Test
+    fun lapStopwatchOnlyAndMonotonicFloorAndPauseFloor_Core22_23_24() {
+        var clock = 10_000_000_000L
+        val engine = ChronoEngine(
+            settingsProvider = { AppSettings() },
+            elapsedNanosClock = { clock }
+        )
+
+        // CORE-22: recordLap rejected in TIMER and INTERVAL modes
+        engine.setMode(AppMode.TIMER, clock)
+        engine.start(clock)
+        clock += 2L * TimeFormatter.NANOS_PER_SECOND
+        assertNull(engine.recordLap(clock))
+
+        // Switch back to STOPWATCH
+        engine.setMode(AppMode.STOPWATCH, clock)
+        engine.start(clock)
+        clock += 5L * TimeFormatter.NANOS_PER_SECOND
+        val lap1 = engine.recordLap(clock)
+        assertNotNull(lap1)
+        assertEquals(5L * TimeFormatter.NANOS_PER_SECOND, lap1!!.splitNanos)
+
+        // CORE-23: Touch timestamp slightly earlier than lap1 must never produce negative lapNanos
+        val lap2 = engine.recordLap(clock - 10_000_000L)
+        assertNotNull(lap2)
+        assertTrue(lap2!!.splitNanos >= lap1.splitNanos)
+        assertTrue(lap2.lapNanos >= 0L)
+
+        // CORE-24: Pause with earlier compensated touch timestamp must never freeze below latest lap split
+        engine.pause(clock - 20_000_000L)
+        assertTrue(engine.snapshot(clock).totalElapsedNanos >= lap2.splitNanos)
+    }
+
+    @Test
+    fun simultaneousMilestonesAndRebaselineAndZeroAllocTickInto_Core26_27_Hw59() {
+        var clock = 0L
+        var settings = AppSettings(
+            milestone = MilestoneConfig(enabled = true, intervalSeconds = 30, customSecondsList = listOf(30, 60))
+        )
+        val fired = mutableListOf<String>()
+        val engine = ChronoEngine(
+            settingsProvider = { settings },
+            elapsedNanosClock = { clock }
+        )
+        engine.addListener(object : ChronoListener {
+            override fun onStateChanged(snapshot: ChronoSnapshot) {}
+            override fun onEvent(event: ChronoEvent, label: String) {
+                if (event == ChronoEvent.MILESTONE) fired.add(label)
+            }
+        })
+
+        engine.start(0L)
+        clock = 30L * TimeFormatter.NANOS_PER_SECOND
+        val renderOut = ChronoRenderSnapshot()
+        engine.tickInto(clock, renderOut)
+        // CORE-26: Both periodic 30s AND custom 30s fire without overwriting each other
+        assertEquals(2, fired.size)
+        assertEquals(clock, renderOut.totalElapsedNanos)
+
+        // CORE-27: Changing interval from 30s -> 10s at 30s re-baselines to idx 3 (doesn't spuriously fire 10s/20s/30s)
+        fired.clear()
+        settings = settings.copy(milestone = settings.milestone.copy(intervalSeconds = 10))
+        engine.onSettingsChanged(settings, clock)
+        clock = 35L * TimeFormatter.NANOS_PER_SECOND
+        engine.tickInto(clock, renderOut)
+        assertTrue(fired.isEmpty())
+        clock = 40L * TimeFormatter.NANOS_PER_SECOND
+        engine.tickInto(clock, renderOut)
+        assertEquals(listOf("40s"), fired)
+    }
+
+    @Test
+    fun timeFormatterEdgeCases_Core52_54_56_57() {
+        // CORE-52: formatDelta(Long.MIN_VALUE) must not overflow with double minus or corrupt digits
+        val minDelta = TimeFormatter.formatDelta(Long.MIN_VALUE, PrecisionMode.MILLISECONDS)
+        assertFalse(minDelta.startsWith("--"))
+        assertTrue(minDelta.startsWith("-"))
+
+        // CORE-54: Negative zero suppressed when truncated value is 0
+        assertEquals("00:00", TimeFormatter.formatCompact(-500_000_000L, PrecisionMode.SECONDS))
+        assertEquals("+0s", TimeFormatter.formatDelta(-500_000_000L, PrecisionMode.SECONDS))
+
+        // CORE-56: Countdown roundUpForCountdown displays 00:01 while 0.5s remains in SECONDS mode
+        assertEquals("00:01", TimeFormatter.formatCompact(500_000_000L, PrecisionMode.SECONDS, roundUpForCountdown = true))
+        assertEquals("00:00", TimeFormatter.formatCompact(0L, PrecisionMode.SECONDS, roundUpForCountdown = true))
+
+        // CORE-57: formatPacePerKm rounds accurately (no 181.9999999 -> 3:01 bug)
+        assertEquals("3:02 /km", TimeFormatter.formatPacePerKm(181_999_999_999L, 1000.0))
+        assertEquals("--:-- /km", TimeFormatter.formatPacePerKm(100L, Double.NaN))
+        assertEquals("--.- km/h", TimeFormatter.formatSpeedKmh(100L, Double.POSITIVE_INFINITY))
+    }
+
+    @Test
+    fun lapAnalyzerEqualLapsCsvFormulaInjectionMarkdownEscapeAndDistance_Core37_46() {
+        // CORE-37: Equal laps must NOT mark Lap #1 as both Best and Worst
+        val equalLaps = listOf(
+            LapRecord(1, 10_000_000_000L, 10_000_000_000L, null),
+            LapRecord(2, 20_000_000_000L, 10_000_000_000L, 0L)
+        )
+        val eqStats = LapAnalyzer.analyze(equalLaps)
+        assertEquals(-1, eqStats.bestLapIndex)
+        assertEquals(-1, eqStats.worstLapIndex)
+        assertEquals(0L, eqStats.stdDevNanos)
+
+        // CORE-41 & CORE-42: CSV escaping quotes & formula injection neutralization
+        assertEquals("\"'=CMD()\"", LapAnalyzer.escapeCsvCell("=CMD()"))
+        assertEquals("\"\"\"quoted\"\"\"", LapAnalyzer.escapeCsvCell("\"quoted\""))
+
+        // CORE-43: Markdown table pipe & newline escaping
+        assertEquals("a \\| b c", LapAnalyzer.escapeMarkdownInline("a | b\nc"))
+
+        // CORE-46: formatDistance boundaries
+        assertEquals("1.00 km", LapAnalyzer.formatDistance(999.7))
+        assertEquals("0.50 m", LapAnalyzer.formatDistance(0.5))
+        assertEquals("-- m", LapAnalyzer.formatDistance(Double.NaN))
+        assertEquals("-- m", LapAnalyzer.formatDistance(-10.0))
+
+        // CORE-59: SQL LIKE wildcard escaping
+        assertEquals("100\\%\\_\\\\test", HistoryDatabase.escapeLikePattern("100%_\\test"))
+    }
+
+    @Test
+    fun appSettingsSanitizationGuardsNaNInfinityAndAlpha_Core51_66() {
+        val corrupted = AppSettings(
+            customAccentColor = 0x00FF5500,
+            secondaryTextAlpha = Float.NaN,
+            timeScale = Float.POSITIVE_INFINITY,
+            hapticIntensity = Float.NEGATIVE_INFINITY,
+            lastDistanceMeters = Double.NaN,
+            startOffsetSeconds = -50L,
+            timerDurationSeconds = 0L,
+            intervalConfig = IntervalConfig(workSeconds = -5, restSeconds = -1, totalSets = -2)
+        ).sanitized()
+
+        assertEquals(0xFFFF5500.toInt(), corrupted.customAccentColor)
+        assertTrue(corrupted.secondaryTextAlpha.isFinite())
+        assertTrue(corrupted.timeScale.isFinite())
+        assertTrue(corrupted.hapticIntensity.isFinite())
+        assertEquals(0.0, corrupted.lastDistanceMeters, 0.0)
+        assertEquals(0L, corrupted.startOffsetSeconds)
+        assertEquals(1L, corrupted.timerDurationSeconds)
+        assertEquals(1, corrupted.intervalConfig.workSeconds)
+        assertEquals(0, corrupted.intervalConfig.restSeconds)
+        assertEquals(0, corrupted.intervalConfig.totalSets)
+    }
+
+    @Test
+    fun analyticalSpringStabilityAcrossRefreshRatesAndNaNGuard_Hw29_32() {
+        // HW-30: Analytical solver produces identical trajectories at 30Hz vs 120Hz (zero Euler drift)
+        val s120 = SpringValue(0f, stiffness = 400f, damping = 24f).apply { target = 1f }
+        val s30 = SpringValue(0f, stiffness = 400f, damping = 24f).apply { target = 1f }
+        repeat(12) { s120.step(1f / 120f) }
+        repeat(3) { s30.step(1f / 30f) }
+        assertTrue("Analytical spring must match across 30Hz and 120Hz", abs(s120.value - s30.value) < 0.002f)
+
+        // HW-29: NaN / Infinity inputs never poison spring state
+        val sNan = SpringValue(Float.NaN, stiffness = -10f, damping = Float.NaN)
+        sNan.target = Float.POSITIVE_INFINITY
+        sNan.step(Float.NaN)
+        assertTrue(sNan.value.isFinite())
+
+        // HW-31: Final settle step returns true once, then false
+        val sSettle = SpringValue(0.9999f, stiffness = 400f, damping = 32f).apply { target = 1f }
+        assertTrue(sSettle.step(1f / 120f))
+        assertEquals(1f, sSettle.value, 0f)
+        assertFalse(sSettle.step(1f / 120f))
     }
 }

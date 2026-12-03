@@ -2,6 +2,7 @@ package com.getime.v1.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -19,6 +20,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -40,17 +42,24 @@ import com.getime.v1.ui.view.TactilePusherView
 import kotlin.math.abs
 
 /**
- * GETIME V1 Main Activity (v2.0.0 — Android 17.2 / POCO F7 Extreme Minimalist Architecture).
+ * GETIME V1 Main Activity (v2.1.0 — Android 17.2 / POCO F7 Extreme Minimalist Architecture).
  *
  * Strictly displays ONLY:
  *   1) Top minimal bar (SW/TMR/INT + 調整/履歴/小窓/設定)
  *   2) Dedicated-thread 120Hz hardware SurfaceView (60-tick clock graphic + live count ONLY)
  *   3) Dual tactile pushers (STOP/START/RESUME & LAP/RESET)
  *
- * - ADPF PerformanceHintManager (UI + dedicated render thread) + 120Hz native display mode lock
- * - 480Hz unbuffered touch + hardware timestamp lag compensation + two-stage mechanical haptics
- * - BUG-17 fixed: tracked dialog dismissal in onDestroy() prevents WindowLeaked
- * - BUG-18 fixed: volume key triggers yield cleanly while dialogs are open
+ * Fixes UI-001..UI-020:
+ * - Moves ChronoListener, SurfaceView render loop, and ADPF session to onStart()/onStop() so
+ *   split-screen & system dialogs never freeze live timing (UI-001)
+ * - Auto-starts floating overlay on return from permission screen + live active highlight on 小窓 button (UI-002, UI-012)
+ * - Handles notification permission grant/denial for RUNNING/PRESTART/PAUSED + pending promotion continuation + SettingsDialog refresh (UI-003)
+ * - Places WindowInsets listener on rootFrame AFTER setContentView() with requestApplyInsets() (UI-005, UI-013)
+ * - Cancels dial longPressRunnable on pause/stop & tracks multi-touch pointerId (UI-006)
+ * - Guards openTrackedDialog with isFinishing/isDestroyed & re-entrancy debounce (UI-007, UI-009)
+ * - Responsive top bar with >= 44dp touch targets, overflow scroll safety, isSelected & contentDescription (UI-008)
+ * - Fixes FULLSCREEN_TAP swipe/release haptic, horizontal swipe guard, duplicate lap pulse, volume-key lag & kick,
+ *   bottomThumbOffsetDp dead zone, mode-switch warning, settings churn, and dialog interaction DisplayGuard refresh
  */
 class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbacks {
 
@@ -65,12 +74,23 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
     private lateinit var surfaceView: ChronoSurfaceView
     private lateinit var pusherContainer: FrameLayout
     private lateinit var pusherView: TactilePusherView
+    private lateinit var overlayBtn: TextView
 
     private val modeTabs = mutableMapOf<AppMode, TextView>()
     private var activeDialog: Dialog? = null
     private var openLapDialog: LapAnalysisDialog? = null
+    private var openSettingsDialog: SettingsDialog? = null
+    private var modeSwitchConfirmDialog: AlertDialog? = null
 
-    // Lightweight UI-thread Choreographer strictly for pusher springs/shockwaves (sleeps at 0 FPS when settled)
+    private var lastAppliedSettings: AppSettings? = null
+    private var lastDialogOpenElapsedMs: Long = 0L
+    private var lastResetToastMs: Long = 0L
+    private var pendingOverlayAutoStart: Boolean = false
+    private var pendingOpenPromotionSettings: Boolean = false
+
+    private var dialLongPressRunnable: Runnable? = null
+
+    // Lightweight UI-thread Choreographer strictly for pusher springs/shockwaves
     private val uiChoreographer = Choreographer.getInstance()
     private var pusherLoopRunning = false
     private var lastPusherFrameNanos = 0L
@@ -80,10 +100,18 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
     private var insetLeft = 0
     private var insetRight = 0
 
+    private val overlayStateListener: (Boolean) -> Unit = { running ->
+        if (!isFinishing && !isDestroyed) {
+            updateOverlayButtonVisual(running)
+            openSettingsDialog?.takeIf { it.isShowing }?.refreshSystemStatus()
+        }
+    }
+
     private val pusherFrameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!pusherLoopRunning) return
-            val dt = if (lastPusherFrameNanos == 0L) 1f / 120f
+            val hz = perfManager.activeRefreshRateHz.coerceIn(30f, 240f)
+            val dt = if (lastPusherFrameNanos == 0L) 1f / hz
             else ((frameTimeNanos - lastPusherFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
             lastPusherFrameNanos = frameTimeNanos
 
@@ -103,61 +131,89 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
         displayGuard = DisplayGuard(this)
         perfManager = PerformanceManager(this)
 
-        configureEdgeToEdgeWindow()
         buildLayout()
-        applySettingsToUi()
+        configureEdgeToEdgeWindow()
+        applySettingsToUi(force = true)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // UI-001: Keep live 120Hz rendering & engine updates active across split-screen / system dialogs
+        perfManager.attach()
+        app.engine.addListener(this)
+        app.addOverlayStateListener(overlayStateListener)
+        surfaceView.resumeRendering()
+        applySettingsToUi(force = false)
+        val snap = app.engine.tick()
+        syncUiState(snap)
+        updateOverlayButtonVisual(app.isFloatingOverlayRunning())
     }
 
     override fun onResume() {
         super.onResume()
-        app.isActivityInForeground = true
-        perfManager.attach()
-        app.engine.addListener(this)
-        displayGuard.recordUserInteraction()
-        applySettingsToUi()
-        val snap = app.engine.tick()
-        syncUiState(snap)
-        surfaceView.requestRenderFrame()
+        app.setActivityForeground(true)
+        displayGuard.onResume()
+
+        // UI-002: Auto-start floating overlay after user grants SYSTEM_ALERT_WINDOW and returns
+        if (pendingOverlayAutoStart) {
+            pendingOverlayAutoStart = false
+            if (Settings.canDrawOverlays(this)) {
+                val started = app.toggleFloatingOverlay(true)
+                if (started) {
+                    Toast.makeText(this, "フローティング小窓を起動しました（長押しで調整・終了）", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        updateOverlayButtonVisual(app.isFloatingOverlayRunning())
+        openSettingsDialog?.takeIf { it.isShowing }?.refreshSystemStatus()
     }
 
     override fun onPause() {
-        app.isActivityInForeground = false
-        stopPusherLoop()
-        surfaceView.pauseRendering()
-        app.engine.removeListener(this)
-        perfManager.detach()
-        displayGuard.restoreBrightness()
+        cancelPendingDialGestures()
+        app.setActivityForeground(false)
+        displayGuard.onPause()
         super.onPause()
     }
 
+    override fun onStop() {
+        stopPusherLoop()
+        surfaceView.pauseRendering()
+        app.engine.removeListener(this)
+        app.removeOverlayStateListener(overlayStateListener)
+        perfManager.detach()
+        app.settingsStore.flush(sync = false)
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        // BUG-17 fix: cleanly dismiss any open dialog before activity destruction
-        try {
-            activeDialog?.dismiss()
-        } catch (_: Throwable) {
-        }
-        activeDialog = null
-        openLapDialog = null
+        cancelPendingDialGestures()
+        dismissTrackedDialogs()
         super.onDestroy()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyResponsiveLayout()
+        rootFrame.requestApplyInsets()
         surfaceView.requestRenderFrame()
         pusherView.requestLayout()
     }
 
     override fun onUserInteraction() {
         super.onUserInteraction()
+        notifyUserInteraction()
+    }
+
+    fun notifyUserInteraction() {
         if (::displayGuard.isInitialized) {
             displayGuard.recordUserInteraction()
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        // BUG-18 fix: do not hijack volume buttons while a modal dialog is open
-        if (activeDialog?.isShowing == true) return super.dispatchKeyEvent(event)
+        if (activeDialog?.isShowing == true || modeSwitchConfirmDialog?.isShowing == true) {
+            return super.dispatchKeyEvent(event)
+        }
 
         val code = event.keyCode
         if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
@@ -170,11 +226,15 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
                     when (action) {
                         VolumeKeyAction.START_STOP -> {
                             onPusherPressImpact(0.018f)
-                            onPrimaryToggle(nowNanos, 0f)
+                            // UI-016: Pass NaN lag so hardware key presses do not overwrite touch latency HUD with 0ms
+                            onPrimaryToggle(nowNanos, Float.NaN)
                         }
                         VolumeKeyAction.LAP -> {
-                            onPusherPressImpact(0.012f)
-                            onSecondaryLap(nowNanos, 0f)
+                            // UI-016: Only kick dial if lap was actually recorded
+                            if (app.engine.recordLap(nowNanos) != null) {
+                                onPusherPressImpact(0.012f)
+                                ensurePusherLoop()
+                            }
                         }
                         VolumeKeyAction.NONE -> {}
                     }
@@ -186,8 +246,14 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
     }
 
     private fun configureEdgeToEdgeWindow() {
+        // UI-005 & OS-65: Configure window after setContentView(), attach insets listener on rootFrame
         window.decorView.setBackgroundColor(Color.BLACK)
-        window.decorView.setOnApplyWindowInsetsListener { _, insets ->
+        window.isNavigationBarContrastEnforced = false
+        window.insetsController?.setSystemBarsAppearance(
+            0,
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        )
+        rootFrame.setOnApplyWindowInsetsListener { _, insets ->
             val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             insetTop = sys.top
             insetBottom = sys.bottom
@@ -196,10 +262,7 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
             applyInsetsPadding()
             insets
         }
-        window.insetsController?.setSystemBarsAppearance(
-            0,
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-        )
+        rootFrame.requestApplyInsets()
     }
 
     private fun buildLayout() {
@@ -212,31 +275,32 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
-        // 1. Top minimal bar (kept exactly as requested)
+        // 1. Top minimal bar (kept clean and responsive with >= 44dp touch targets, UI-008)
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(UiKit.dp(this@MainActivity, 14f), UiKit.dp(this@MainActivity, 6f), UiKit.dp(this@MainActivity, 14f), UiKit.dp(this@MainActivity, 4f))
+            setPadding(UiKit.dp(this@MainActivity, 12f), UiKit.dp(this@MainActivity, 4f), UiKit.dp(this@MainActivity, 12f), UiKit.dp(this@MainActivity, 4f))
         }
 
         val modeGroup = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val tabLabels = listOf(AppMode.STOPWATCH to "SW", AppMode.TIMER to "TMR", AppMode.INTERVAL to "INT")
         for ((mode, label) in tabLabels) {
             val tv = TextView(this).apply {
                 text = label
+                contentDescription = "${mode.jpLabel}モード"
                 textSize = 11f
                 letterSpacing = 0.14f
+                gravity = Gravity.CENTER
+                minHeight = UiKit.dp(this@MainActivity, 44f)
+                minWidth = UiKit.dp(this@MainActivity, 40f)
                 typeface = app.fontManager.mono(600)
-                setPadding(UiKit.dp(this@MainActivity, 9f), UiKit.dp(this@MainActivity, 7f), UiKit.dp(this@MainActivity, 9f), UiKit.dp(this@MainActivity, 7f))
+                setPadding(UiKit.dp(this@MainActivity, 9f), UiKit.dp(this@MainActivity, 8f), UiKit.dp(this@MainActivity, 9f), UiKit.dp(this@MainActivity, 8f))
                 setOnClickListener {
-                    app.hapticEngine.playUiTick(app.settingsStore.current)
-                    app.engine.setMode(mode)
-                    refreshModeTabs()
-                    surfaceView.requestRenderFrame()
+                    handleModeTabClick(mode)
                 }
             }
             modeTabs[mode] = tv
@@ -244,23 +308,44 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
         }
         topBar.addView(modeGroup)
 
-        fun microAction(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        val actionsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END)
+        }
+
+        fun microAction(label: String, desc: String, onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
+            contentDescription = desc
             textSize = 11f
             letterSpacing = 0.06f
+            gravity = Gravity.CENTER
+            minHeight = UiKit.dp(this@MainActivity, 44f)
+            minWidth = UiKit.dp(this@MainActivity, 42f)
             setTextColor(0x99FFFFFF.toInt())
             typeface = app.fontManager.uiRegular(500)
-            setPadding(UiKit.dp(this@MainActivity, 8f), UiKit.dp(this@MainActivity, 7f), UiKit.dp(this@MainActivity, 8f), UiKit.dp(this@MainActivity, 7f))
+            setPadding(UiKit.dp(this@MainActivity, 8f), UiKit.dp(this@MainActivity, 8f), UiKit.dp(this@MainActivity, 8f), UiKit.dp(this@MainActivity, 8f))
             setOnClickListener {
-                app.hapticEngine.playUiTick(app.settingsStore.current)
+                notifyUserInteraction()
                 onClick()
+                app.hapticEngine.playUiTick(app.settingsStore.current)
             }
         }
 
-        topBar.addView(microAction("調整") { openTimeAdjustSheet() })
-        topBar.addView(microAction("履歴") { openTrackedDialog(HistoryDialog(this, app)) })
-        topBar.addView(microAction("小窓") { toggleFloatingOverlayWithPermissionCheck(!app.isFloatingOverlayRunning()) })
-        topBar.addView(microAction("設定") { openSettingsSheet() })
+        actionsRow.addView(microAction("調整", "時間とプリセットを調整") { openTimeAdjustSheet() })
+        actionsRow.addView(microAction("履歴", "保存済み履歴を開く") { openTrackedDialog(HistoryDialog(this, app)) })
+        overlayBtn = microAction("小窓", "フローティング小窓を切替") {
+            toggleFloatingOverlayWithPermissionCheck(!app.isFloatingOverlayRunning())
+        }
+        actionsRow.addView(overlayBtn)
+        actionsRow.addView(microAction("設定", "設定スタジオを開く") { openSettingsSheet() })
+
+        actionsScroll.addView(actionsRow)
+        topBar.addView(actionsScroll)
 
         // 2. Center dedicated-thread 120Hz Hardware SurfaceView (clock graphic + live count ONLY)
         dialContainer = FrameLayout(this).apply {
@@ -273,7 +358,7 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
         )
         attachDialGestures()
 
-        // 3. Bottom tactile pusher bar (STOP/START & LAP/RESET ONLY — zero lap strip clutter!)
+        // 3. Bottom tactile pusher bar (STOP/START & LAP/RESET ONLY)
         pusherContainer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -300,27 +385,87 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
         setContentView(rootFrame)
     }
 
+    private fun handleModeTabClick(targetMode: AppMode) {
+        notifyUserInteraction()
+        // UI-018: Ignore re-tap on active mode tab
+        if (app.engine.currentMode() == targetMode) return
+        val curState = app.engine.currentState()
+        val settings = app.settingsStore.current
+
+        if ((curState == RunState.RUNNING || curState == RunState.PRESTART) && !settings.autoArchiveOnReset) {
+            // Confirm before discarding active un-archived measurement
+            modeSwitchConfirmDialog?.dismiss()
+            modeSwitchConfirmDialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("モードを切替えますか？")
+                .setMessage("現在計測中のデータは自動保存OFFのためリセットされます。")
+                .setPositiveButton("切替える") { _, _ ->
+                    commitModeSwitch(targetMode)
+                }
+                .setNegativeButton("キャンセル", null)
+                .show()
+            return
+        }
+
+        if (curState == RunState.RUNNING && settings.autoArchiveOnReset) {
+            Toast.makeText(this, "計測中の記録を履歴に保存して切替えました", Toast.LENGTH_SHORT).show()
+        }
+        commitModeSwitch(targetMode)
+    }
+
+    private fun commitModeSwitch(mode: AppMode) {
+        app.hapticEngine.playUiTick(app.settingsStore.current)
+        app.engine.setMode(mode)
+        refreshModeTabs()
+        surfaceView.requestRenderFrame()
+    }
+
+    private fun updateOverlayButtonVisual(running: Boolean) {
+        if (!::overlayBtn.isInitialized) return
+        val accent = TactilePusherView.ensureReadableAgainstBg(
+            app.settingsStore.current.activeAccentColor,
+            app.settingsStore.current.backgroundColor,
+            Color.WHITE
+        )
+        overlayBtn.isSelected = running
+        overlayBtn.setTextColor(if (running) accent else 0x99FFFFFF.toInt())
+        overlayBtn.background = if (running) {
+            UiKit.roundedBox(this, 0x14FFFFFF, (0x66 shl 24) or (accent and 0x00FFFFFF), 14f, 1f)
+        } else null
+    }
+
+    private fun cancelPendingDialGestures() {
+        dialLongPressRunnable?.let {
+            if (::surfaceView.isInitialized) surfaceView.removeCallbacks(it)
+        }
+    }
+
     private fun attachDialGestures() {
-        val density = resources.displayMetrics.density
+        var activePointerId = MotionEvent.INVALID_POINTER_ID
         var downX = 0f
         var downY = 0f
         var downTimeMs = 0L
         var handledSwipeOrLong = false
+        var firedFullscreenDown = false
 
         val longPressRunnable = Runnable {
+            if (isFinishing || isDestroyed) return@Runnable
             handledSwipeOrLong = true
             app.hapticEngine.playUiTick(app.settingsStore.current)
             openTimeAdjustSheet()
         }
+        dialLongPressRunnable = longPressRunnable
 
         surfaceView.setOnTouchListener { v, ev ->
+            val d = resources.displayMetrics.density
             val settings = app.settingsStore.current
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    activePointerId = ev.getPointerId(0)
                     downX = ev.x
                     downY = ev.y
                     downTimeMs = SystemClock.uptimeMillis()
                     handledSwipeOrLong = false
+                    firedFullscreenDown = false
                     displayGuard.recordUserInteraction()
 
                     if (settings.buttonLayoutMode == ButtonLayoutMode.FULLSCREEN_TAP &&
@@ -329,19 +474,28 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
                         val (exact, lagMs) = TactilePusherView.computeHardwareCompensatedTiming(ev)
                         onPusherPressImpact(0.018f)
                         onPrimaryToggle(exact, lagMs)
-                        handledSwipeOrLong = true
+                        firedFullscreenDown = true
                         return@setOnTouchListener true
                     }
                     v.postDelayed(longPressRunnable, 460L)
                     true
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    // UI-006: Cancel long press on multi-touch and keep tracking initial pointer
+                    v.removeCallbacks(longPressRunnable)
+                    true
+                }
                 MotionEvent.ACTION_MOVE -> {
-                    val dy = ev.y - downY
-                    val dx = ev.x - downX
-                    if (abs(dy) > 14f * density || abs(dx) > 14f * density) {
+                    if (activePointerId == MotionEvent.INVALID_POINTER_ID) return@setOnTouchListener false
+                    val idx = ev.findPointerIndex(activePointerId)
+                    if (idx < 0) return@setOnTouchListener false
+                    val dy = ev.getY(idx) - downY
+                    val dx = ev.getX(idx) - downX
+                    if (abs(dy) > 14f * d || abs(dx) > 14f * d) {
                         v.removeCallbacks(longPressRunnable)
                     }
-                    if (!handledSwipeOrLong && dy < -52f * density && abs(dy) > abs(dx) * 1.4f) {
+                    // UI-010: Allow upward swipe to open Lap Analysis even in FULLSCREEN_TAP
+                    if (!handledSwipeOrLong && dy < -56f * d && abs(dy) > abs(dx) * 1.4f) {
                         handledSwipeOrLong = true
                         v.removeCallbacks(longPressRunnable)
                         app.hapticEngine.playUiTick(settings)
@@ -349,11 +503,29 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
                     }
                     true
                 }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val idx = ev.actionIndex
+                    if (ev.getPointerId(idx) == activePointerId) {
+                        v.removeCallbacks(longPressRunnable)
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                    }
+                    true
+                }
                 MotionEvent.ACTION_UP -> {
+                    val idx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                        ev.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                    } else 0
                     v.removeCallbacks(longPressRunnable)
-                    if (!handledSwipeOrLong && settings.buttonLayoutMode == ButtonLayoutMode.FULLSCREEN_TAP) {
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    if (firedFullscreenDown) {
+                        // UI-010: Fire stage-2 release haptic on lift after FULLSCREEN_TAP ACTION_DOWN
+                        if (!handledSwipeOrLong) onPusherReleased()
+                    } else if (!handledSwipeOrLong && settings.buttonLayoutMode == ButtonLayoutMode.FULLSCREEN_TAP) {
                         val dt = SystemClock.uptimeMillis() - downTimeMs
-                        if (dt < 360L && abs(ev.y - downY) < 18f * density) {
+                        val dx = abs(ev.getX(idx) - downX)
+                        val dy = abs(ev.getY(idx) - downY)
+                        // UI-011: Reject horizontal swipes as taps
+                        if (dt < 360L && dx < 18f * d && dy < 18f * d) {
                             val (exact, lagMs) = TactilePusherView.computeHardwareCompensatedTiming(ev)
                             onPusherPressImpact(0.018f)
                             onPrimaryToggle(exact, lagMs)
@@ -363,6 +535,7 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     v.removeCallbacks(longPressRunnable)
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                     true
                 }
                 else -> false
@@ -370,12 +543,19 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
         }
     }
 
-    private fun applySettingsToUi() {
+    private fun applySettingsToUi(force: Boolean = false) {
         val s = app.settingsStore.current
+        // UI-019: Skip redundant UI churn when settings haven't actually changed
+        if (!force && lastAppliedSettings == s) return
+        val layoutChanged = lastAppliedSettings?.buttonLayoutMode != s.buttonLayoutMode
+        lastAppliedSettings = s
+
         rootFrame.setBackgroundColor(s.backgroundColor)
         surfaceView.applySettings(s)
         pusherView.update(s, app.engine.currentState(), app.engine.currentMode())
-        pusherView.requestLayout()
+        if (layoutChanged) {
+            pusherView.requestLayout()
+        }
 
         val desiredOrientation = when (s.orientationLock) {
             OrientationLock.AUTO -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -387,6 +567,7 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
         }
 
         refreshModeTabs()
+        updateOverlayButtonVisual(app.isFloatingOverlayRunning())
         applyInsetsPadding()
         applyResponsiveLayout()
         syncUiState(app.engine.snapshot())
@@ -395,10 +576,11 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
 
     private fun applyInsetsPadding() {
         val s = app.settingsStore.current
-        val extraBottom = UiKit.dp(this, (12 + s.bottomThumbOffsetDp).toFloat()).coerceAtLeast(0)
+        // UI-017: Base 24dp eliminates dead zone for negative bottomThumbOffsetDp (-24..68dp)
+        val extraBottom = UiKit.dp(this, (24 + s.bottomThumbOffsetDp).toFloat()).coerceAtLeast(0)
         mainColumn.setPadding(
             insetLeft,
-            insetTop + UiKit.dp(this, 4f),
+            insetTop + UiKit.dp(this, 2f),
             insetRight,
             insetBottom + extraBottom
         )
@@ -406,15 +588,17 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
 
     private fun applyResponsiveLayout() {
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val topPadV = if (isLandscape) UiKit.dp(this, 2f) else UiKit.dp(this, 6f)
-        topBar.setPadding(UiKit.dp(this, 14f), topPadV, UiKit.dp(this, 14f), topPadV)
+        val topPadV = if (isLandscape) UiKit.dp(this, 2f) else UiKit.dp(this, 4f)
+        topBar.setPadding(UiKit.dp(this, 12f), topPadV, UiKit.dp(this, 12f), topPadV)
     }
 
     private fun refreshModeTabs() {
         val currentMode = app.engine.currentMode()
-        val accent = app.settingsStore.current.activeAccentColor
+        val s = app.settingsStore.current
+        val accent = TactilePusherView.ensureReadableAgainstBg(s.activeAccentColor, s.backgroundColor, Color.WHITE)
         for ((mode, tv) in modeTabs) {
             val active = (mode == currentMode)
+            tv.isSelected = active
             tv.setTextColor(if (active) accent else 0x55FFFFFF)
             tv.background = if (active) {
                 UiKit.roundedBox(this, 0x14FFFFFF, (0x66 shl 24) or (accent and 0x00FFFFFF), 14f, 1f)
@@ -447,27 +631,35 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
 
     override fun onPrimaryToggle(exactElapsedNanos: Long, touchLagMs: Float) {
         displayGuard.recordUserInteraction()
-        surfaceView.recordTouchLatencyMs(touchLagMs)
+        if (touchLagMs.isFinite()) surfaceView.recordTouchLatencyMs(touchLagMs)
         app.engine.toggleStartPause(exactElapsedNanos)
         ensurePusherLoop()
     }
 
     override fun onSecondaryLap(exactElapsedNanos: Long, touchLagMs: Float) {
         displayGuard.recordUserInteraction()
-        surfaceView.recordTouchLatencyMs(touchLagMs)
-        val lap = app.engine.recordLap(exactElapsedNanos)
-        if (lap != null) {
-            surfaceView.triggerChronoPulse()
-        }
+        if (touchLagMs.isFinite()) surfaceView.recordTouchLatencyMs(touchLagMs)
+        // UI-015: Single ChronoPulse triggered via onEvent(ChronoEvent.LAP) — no duplicate here
+        app.engine.recordLap(exactElapsedNanos)
         ensurePusherLoop()
     }
 
     override fun onReset(exactElapsedNanos: Long, touchLagMs: Float) {
         displayGuard.recordUserInteraction()
-        surfaceView.recordTouchLatencyMs(touchLagMs)
+        if (touchLagMs.isFinite()) surfaceView.recordTouchLatencyMs(touchLagMs)
         val ok = app.engine.reset(exactElapsedNanos)
-        if (!ok && app.engine.currentState() == RunState.RUNNING) {
-            Toast.makeText(this, "計測中はリセットできません（STOP後にリセット）", Toast.LENGTH_SHORT).show()
+        if (!ok) {
+            val st = app.engine.currentState()
+            val nowMs = SystemClock.elapsedRealtime()
+            if ((st == RunState.RUNNING || st == RunState.PRESTART) && nowMs - lastResetToastMs > 1_500L) {
+                lastResetToastMs = nowMs
+                val msg = if (st == RunState.PRESTART) {
+                    "準備カウントダウン中はリセットできません"
+                } else {
+                    "計測中はリセットできません（STOP後にリセット）"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
         }
         ensurePusherLoop()
     }
@@ -485,6 +677,7 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
     override fun onStateChanged(snapshot: ChronoSnapshot) {
         runOnUiThread {
             if (!isFinishing && !isDestroyed) {
+                refreshModeTabs()
                 syncUiState(snapshot)
                 ensurePusherLoop()
             }
@@ -492,89 +685,128 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
     }
 
     override fun onEvent(event: ChronoEvent, label: String) {
-        if (event == ChronoEvent.MILESTONE || event == ChronoEvent.PHASE_CHANGE ||
-            event == ChronoEvent.FINISHED || event == ChronoEvent.LAP
-        ) {
-            surfaceView.triggerChronoPulse()
+        when (event) {
+            ChronoEvent.MILESTONE -> surfaceView.triggerChronoPulse(isMilestone = true)
+            ChronoEvent.PHASE_CHANGE, ChronoEvent.FINISHED, ChronoEvent.LAP ->
+                surfaceView.triggerChronoPulse(isMilestone = false)
+            else -> {}
         }
     }
 
-    // --- Tracked Dialogs (BUG-17 safe lifecycle) ---
+    // --- Tracked Dialogs (UI-007, UI-009 safe lifecycle) ---
 
-    private fun openTrackedDialog(dialog: Dialog) {
+    private fun dismissTrackedDialogs() {
+        try {
+            modeSwitchConfirmDialog?.dismiss()
+        } catch (_: Exception) {
+        }
+        modeSwitchConfirmDialog = null
         try {
             activeDialog?.dismiss()
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
+        }
+        activeDialog = null
+        openLapDialog = null
+        openSettingsDialog = null
+    }
+
+    private fun openTrackedDialog(dialog: Dialog, onShown: (() -> Unit)? = null) {
+        if (isFinishing || isDestroyed) return
+        val nowMs = SystemClock.uptimeMillis()
+        if (nowMs - lastDialogOpenElapsedMs < 180L) return
+        lastDialogOpenElapsedMs = nowMs
+
+        try {
+            activeDialog?.dismiss()
+        } catch (_: Exception) {
         }
         activeDialog = dialog
         dialog.setOnDismissListener {
             if (activeDialog === dialog) activeDialog = null
             if (openLapDialog === dialog) openLapDialog = null
+            if (openSettingsDialog === dialog) openSettingsDialog = null
         }
-        dialog.show()
+        try {
+            dialog.show()
+            onShown?.invoke()
+        } catch (_: Exception) {
+            if (activeDialog === dialog) activeDialog = null
+        }
     }
 
     private fun openLapAnalysisSheet() {
         val dlg = LapAnalysisDialog(this, app)
-        openLapDialog = dlg
-        openTrackedDialog(dlg)
+        openTrackedDialog(dlg) { openLapDialog = dlg }
     }
 
     private fun openTimeAdjustSheet() {
-        openTrackedDialog(TimeAdjustDialog(this, app) { applySettingsToUi() })
+        openTrackedDialog(TimeAdjustDialog(this, app) { applySettingsToUi(force = false) })
     }
 
     private fun openSettingsSheet() {
-        openTrackedDialog(
-            SettingsDialog(
-                context = this,
-                app = app,
-                onRequestNotificationPermission = {
-                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
-                },
-                onOpenLiveUpdatesSettings = { openLiveUpdatesPromotionSettings() },
-                onToggleFloatingOverlay = { enable -> toggleFloatingOverlayWithPermissionCheck(enable) },
-                onOpenBatteryOptimization = { openHyperOsBatterySettings() },
-                onSettingsApplied = { applySettingsToUi() }
-            )
+        val dlg = SettingsDialog(
+            context = this,
+            app = app,
+            onRequestNotificationPermission = {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+            },
+            onOpenLiveUpdatesSettings = { openLiveUpdatesPromotionSettings() },
+            onToggleFloatingOverlay = { enable -> toggleFloatingOverlayWithPermissionCheck(enable) },
+            onOpenBatteryOptimization = { openHyperOsBatterySettings() },
+            onSettingsApplied = { applySettingsToUi(force = false) }
         )
+        openTrackedDialog(dlg) { openSettingsDialog = dlg }
     }
 
-    private fun toggleFloatingOverlayWithPermissionCheck(enable: Boolean) {
+    private fun toggleFloatingOverlayWithPermissionCheck(enable: Boolean): Boolean {
         if (!enable) {
             app.toggleFloatingOverlay(false)
+            updateOverlayButtonVisual(false)
             Toast.makeText(this, "フローティング小窓を閉じました", Toast.LENGTH_SHORT).show()
-            return
+            return true
         }
         if (Settings.canDrawOverlays(this)) {
-            app.toggleFloatingOverlay(true)
-            Toast.makeText(this, "フローティング小窓を起動しました（長押しで調整・終了）", Toast.LENGTH_SHORT).show()
+            val ok = app.toggleFloatingOverlay(true)
+            if (ok) {
+                Toast.makeText(this, "フローティング小窓を起動しました（長押しで調整・終了）", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "フローティング小窓の起動に失敗しました", Toast.LENGTH_SHORT).show()
+            }
+            return ok
         } else {
+            pendingOverlayAutoStart = true
             Toast.makeText(this, "「他のアプリの上に重ねて表示」を許可してください", Toast.LENGTH_LONG).show()
             try {
                 startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
+                pendingOverlayAutoStart = false
             }
+            return false
         }
     }
 
     private fun openLiveUpdatesPromotionSettings() {
         if (!ChronoForegroundService.hasNotificationPermission(this)) {
+            pendingOpenPromotionSettings = true
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
             return
         }
+        launchPromotionSettingsIntent()
+    }
+
+    private fun launchPromotionSettingsIntent() {
         try {
             startActivity(
                 Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
             )
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             try {
                 startActivity(
                     Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
                 )
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
             }
         }
     }
@@ -582,23 +814,30 @@ class MainActivity : Activity(), ChronoListener, TactilePusherView.ActionCallbac
     private fun openHyperOsBatterySettings() {
         try {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             try {
                 startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
             }
         }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_NOTIF && ChronoForegroundService.hasNotificationPermission(this)) {
-            val snap = app.engine.snapshot()
-            if (snap.state == RunState.RUNNING || snap.state == RunState.PAUSED) {
-                ChronoForegroundService.sync(this)
-            }
+        if (requestCode != REQ_NOTIF) return
+        val granted = ChronoForegroundService.hasNotificationPermission(this)
+        val shouldOpenPromo = pendingOpenPromotionSettings
+        pendingOpenPromotionSettings = false
+
+        if (granted) {
+            // UI-003 & OS-25: Reconcile RUNNING, PRESTART, PAUSED & FINISHED cleanly
+            app.reconcileLiveUpdateService(allowFgsStart = true)
             Toast.makeText(this, "Live Updates 通知が有効になりました", Toast.LENGTH_SHORT).show()
+            if (shouldOpenPromo) launchPromotionSettingsIntent()
+        } else {
+            Toast.makeText(this, "通知権限が拒否されました（設定から許可できます）", Toast.LENGTH_LONG).show()
         }
+        openSettingsDialog?.takeIf { it.isShowing }?.refreshSystemStatus()
     }
 
     companion object {

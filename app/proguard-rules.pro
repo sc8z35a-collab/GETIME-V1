@@ -1,6 +1,13 @@
 # Keep code readable without obfuscation (shrink & optimize only for ultra-light APK)
 -dontobfuscate
 -keepattributes SourceFile,LineNumberTable
--keep class com.getime.v1.system.** { *; }
--keep class com.getime.v1.ui.MainActivity { *; }
--keep class com.getime.v1.GetimeApp { *; }
+
+# OS-64: Explicitly preserve persisted enum names/values used by SettingsStore, StateCheckpointStore & HistoryDatabase
+-keep enum com.getime.v1.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keepclassmembers enum com.getime.v1.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}

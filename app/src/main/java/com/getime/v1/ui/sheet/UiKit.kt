@@ -3,18 +3,36 @@ package com.getime.v1.ui.sheet
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.os.Build
+import android.text.InputFilter
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.inputmethod.EditorInfo
 import android.widget.*
 import com.getime.v1.GetimeApp
+import com.getime.v1.ui.view.TactilePusherView
 import kotlin.math.roundToInt
 
 /**
  * Pure-platform Braun / Swiss industrial design UI builders (zero AndroidX/Material bloat).
+ * Fixes UI-021..UI-030:
+ * - Controlled/rejectable toggleRow with handle & post-callback haptics
+ * - sliderRow with onCommit (onStopTrackingTouch), clamped initial value, true SeekBar min/max & stateDescription
+ * - optionChipsRow skips redundant re-tap, scrolls selected chip into view, fires callback before haptic
+ * - RippleDrawable tactile feedback, >= 44dp touch targets, accessibility stateDescription/isSelected
+ * - darkEditText preserves inputType (maxLines=1 instead of isSingleLine), imeOptions, LengthFilter
+ * - pillButton tintUnselected supports red danger buttons clearly
+ * - copyToClipboard handles TransactionTooLargeException & avoids duplicate Android 13+ system Toast
+ * - WCAG 2.1 alpha-safe isLight() & shared WindowInsets helper for all sheets
  */
 object UiKit {
 
@@ -25,6 +43,9 @@ object UiKit {
     const val TEXT_PRIMARY = 0xFFFFFFFF.toInt()
     const val TEXT_SECONDARY = 0x99FFFFFF.toInt()
     const val TEXT_MUTED = 0x59FFFFFF
+    const val DANGER_RED = 0xFFFF2D20.toInt()
+
+    private const val MAX_CLIPBOARD_CHARS = 350_000
 
     fun dp(context: Context, v: Float): Int = (v * context.resources.displayMetrics.density).roundToInt()
 
@@ -40,6 +61,47 @@ object UiKit {
         if (strokeDp > 0f && strokeColor != 0) {
             setStroke(dp(context, strokeDp).coerceAtLeast(1), strokeColor)
         }
+    }
+
+    fun rippleRoundedBox(
+        context: Context,
+        fillColor: Int,
+        strokeColor: Int = BORDER_HAIRLINE,
+        radiusDp: Float = 14f,
+        strokeDp: Float = 1f,
+        rippleColor: Int = 0x33FFFFFF
+    ): Drawable {
+        val content = roundedBox(context, fillColor, strokeColor, radiusDp, strokeDp)
+        val mask = roundedBox(context, Color.WHITE, 0, radiusDp, 0f)
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+    }
+
+    /**
+     * Applies dynamic systemBars + displayCutout (+ optional IME) WindowInsets padding to sheet roots
+     * (fixes UI-031, UI-044, UI-058, UI-069).
+     */
+    fun applySheetWindowInsets(
+        view: View,
+        baseLeftDp: Float = 16f,
+        baseTopDp: Float = 12f,
+        baseRightDp: Float = 16f,
+        baseBottomDp: Float = 16f,
+        includeIme: Boolean = true
+    ) {
+        val typeMask = WindowInsets.Type.systemBars() or
+            WindowInsets.Type.displayCutout() or
+            (if (includeIme) WindowInsets.Type.ime() else 0)
+        view.setOnApplyWindowInsetsListener { v, insets ->
+            val sys = insets.getInsets(typeMask)
+            v.setPadding(
+                dp(v.context, baseLeftDp) + sys.left,
+                dp(v.context, baseTopDp) + sys.top,
+                dp(v.context, baseRightDp) + sys.right,
+                dp(v.context, baseBottomDp) + sys.bottom
+            )
+            insets
+        }
+        view.requestApplyInsets()
     }
 
     fun sectionHeader(context: Context, app: GetimeApp, title: String, accent: Int): TextView {
@@ -72,27 +134,44 @@ object UiKit {
         label: String,
         selected: Boolean = false,
         accent: Int = 0xFFFF5500.toInt(),
+        tintUnselected: Boolean = false,
+        playHaptic: Boolean = true,
         onClick: () -> Unit
     ): TextView {
         val isLightAccent = isLight(accent)
+        val unselectedStroke = if (tintUnselected) (0x77 shl 24) or (accent and 0x00FFFFFF) else BORDER_HAIRLINE
+        val unselectedText = if (tintUnselected) accent else TEXT_PRIMARY
         return TextView(context).apply {
             text = label
             textSize = 11.5f
-            typeface = app.fontManager.uiRegular(if (selected) 600 else 450)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            typeface = app.fontManager.uiRegular(if (selected) 600 else 500)
             gravity = Gravity.CENTER
-            setPadding(dp(context, 12f), dp(context, 7f), dp(context, 12f), dp(context, 7f))
-            setTextColor(if (selected) (if (isLightAccent) Color.BLACK else Color.WHITE) else TEXT_PRIMARY)
-            background = roundedBox(
+            minHeight = dp(context, 40f)
+            setPadding(dp(context, 13f), dp(context, 8f), dp(context, 13f), dp(context, 8f))
+            setTextColor(if (selected) (if (isLightAccent) Color.BLACK else Color.WHITE) else unselectedText)
+            background = rippleRoundedBox(
                 context,
                 fillColor = if (selected) accent else BG_CHIP,
-                strokeColor = if (selected) accent else BORDER_HAIRLINE,
+                strokeColor = if (selected) accent else unselectedStroke,
                 radiusDp = 20f
             )
+            isSelected = selected
             setOnClickListener {
-                app.hapticEngine.playUiTick(app.settingsStore.current)
                 onClick()
+                if (playHaptic) {
+                    app.hapticEngine.playUiTick(app.settingsStore.current)
+                }
             }
         }
+    }
+
+    class ToggleHandle(
+        val view: LinearLayout,
+        private val setCheckedFn: (Boolean) -> Unit
+    ) {
+        fun setChecked(checked: Boolean) = setCheckedFn(checked)
     }
 
     fun toggleRow(
@@ -104,11 +183,31 @@ object UiKit {
         accent: Int,
         onToggle: (Boolean) -> Unit
     ): LinearLayout {
+        return toggleRowControlled(context, app, title, subtitle, checked, accent) { next ->
+            onToggle(next)
+            true
+        }.view
+    }
+
+    /**
+     * Controlled toggleRow (UI-021, UI-023): callback executes BEFORE visual commit & haptic;
+     * returning false rejects the visual flip (e.g. when waiting on runtime permission).
+     */
+    fun toggleRowControlled(
+        context: Context,
+        app: GetimeApp,
+        title: String,
+        subtitle: String? = null,
+        checked: Boolean,
+        accent: Int,
+        onAttemptToggle: (Boolean) -> Boolean
+    ): ToggleHandle {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(context, 48f)
             setPadding(dp(context, 12f), dp(context, 10f), dp(context, 12f), dp(context, 10f))
-            background = roundedBox(context, BG_SURFACE, BORDER_HAIRLINE, 12f)
+            background = rippleRoundedBox(context, BG_SURFACE, BORDER_HAIRLINE, 12f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -144,7 +243,7 @@ object UiKit {
             typeface = app.fontManager.mono(650)
             gravity = Gravity.CENTER
             minWidth = dp(context, 48f)
-            setPadding(dp(context, 10f), dp(context, 5f), dp(context, 10f), dp(context, 5f))
+            setPadding(dp(context, 10f), dp(context, 6f), dp(context, 10f), dp(context, 6f))
         }
 
         fun renderBadge() {
@@ -156,18 +255,26 @@ object UiKit {
                 strokeColor = if (state) accent else BORDER_HAIRLINE,
                 radiusDp = 16f
             )
+            row.isSelected = state
+            row.stateDescription = if (state) "オン" else "オフ"
         }
         renderBadge()
 
         row.addView(textCol)
         row.addView(badge)
         row.setOnClickListener {
-            state = !state
-            renderBadge()
+            val next = !state
+            val accepted = onAttemptToggle(next)
+            if (accepted) {
+                state = next
+                renderBadge()
+            }
             app.hapticEngine.playUiTick(app.settingsStore.current)
-            onToggle(state)
         }
-        return row
+        return ToggleHandle(row) { newChecked ->
+            state = newChecked
+            renderBadge()
+        }
     }
 
     fun sliderRow(
@@ -179,8 +286,12 @@ object UiKit {
         maxVal: Int,
         currentVal: Int,
         accent: Int,
+        onCommit: ((Int) -> Unit)? = null,
         onChange: (Int) -> Unit
     ): LinearLayout {
+        val safeMax = maxOf(minVal + 1, maxVal)
+        val clampedInitial = currentVal.coerceIn(minVal, safeMax)
+
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(context, 12f), dp(context, 10f), dp(context, 12f), dp(context, 10f))
@@ -203,7 +314,7 @@ object UiKit {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val valTv = TextView(context).apply {
-            text = valueTextProvider(currentVal)
+            text = valueTextProvider(clampedInitial)
             textSize = 12f
             setTextColor(accent)
             typeface = app.fontManager.mono(600)
@@ -212,20 +323,30 @@ object UiKit {
         header.addView(valTv)
 
         val seek = SeekBar(context).apply {
-            max = (maxVal - minVal).coerceAtLeast(1)
-            progress = (currentVal - minVal).coerceIn(0, max)
-            setPadding(dp(context, 4f), dp(context, 8f), dp(context, 4f), dp(context, 2f))
-            thumbTintList = android.content.res.ColorStateList.valueOf(accent)
-            progressTintList = android.content.res.ColorStateList.valueOf(accent)
-            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0x33FFFFFF)
+            // UI-026: Native SeekBar min/max reports exact accessibility range to TalkBack
+            min = minVal
+            max = safeMax
+            progress = clampedInitial
+            contentDescription = title
+            stateDescription = valueTextProvider(clampedInitial)
+            minimumHeight = dp(context, 44f)
+            setPadding(dp(context, 4f), dp(context, 8f), dp(context, 4f), dp(context, 4f))
+            thumbTintList = ColorStateList.valueOf(accent)
+            progressTintList = ColorStateList.valueOf(accent)
+            progressBackgroundTintList = ColorStateList.valueOf(0x33FFFFFF)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val v = minVal + p
-                    valTv.text = valueTextProvider(v)
+                    val v = p.coerceIn(minVal, safeMax)
+                    val formatted = valueTextProvider(v)
+                    valTv.text = formatted
+                    stateDescription = formatted
                     if (fromUser) onChange(v)
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    val v = (sb?.progress ?: clampedInitial).coerceIn(minVal, safeMax)
+                    onCommit?.invoke(v)
+                }
             })
         }
 
@@ -241,6 +362,8 @@ object UiKit {
         options: List<Pair<T, String>>,
         selected: T,
         accent: Int,
+        subtitle: String? = null,
+        playHaptic: Boolean = true,
         onSelected: (T) -> Unit
     ): LinearLayout {
         val box = LinearLayout(context).apply {
@@ -257,8 +380,17 @@ object UiKit {
             textSize = 13f
             setTextColor(TEXT_PRIMARY)
             typeface = app.fontManager.uiRegular(500)
-            setPadding(0, 0, 0, dp(context, 8f))
+            setPadding(0, 0, 0, dp(context, if (subtitle.isNullOrEmpty()) 8f else 2f))
         })
+        if (!subtitle.isNullOrEmpty()) {
+            box.addView(TextView(context).apply {
+                text = subtitle
+                textSize = 10.5f
+                setTextColor(TEXT_SECONDARY)
+                typeface = app.fontManager.uiRegular(400)
+                setPadding(0, 0, 0, dp(context, 8f))
+            })
+        }
 
         val scroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -277,7 +409,8 @@ object UiKit {
                 val sel = (item == currentSelected)
                 tv.setTextColor(if (sel) (if (isLightAccent) Color.BLACK else Color.WHITE) else TEXT_PRIMARY)
                 tv.typeface = app.fontManager.uiRegular(if (sel) 600 else 450)
-                tv.background = roundedBox(
+                tv.isSelected = sel
+                tv.background = rippleRoundedBox(
                     context,
                     fillColor = if (sel) accent else BG_CHIP,
                     strokeColor = if (sel) accent else BORDER_HAIRLINE,
@@ -290,16 +423,22 @@ object UiKit {
             val tv = TextView(context).apply {
                 text = label
                 textSize = 11.5f
-                setPadding(dp(context, 11f), dp(context, 6f), dp(context, 11f), dp(context, 6f))
+                gravity = Gravity.CENTER
+                minHeight = dp(context, 40f)
+                setPadding(dp(context, 12f), dp(context, 8f), dp(context, 12f), dp(context, 8f))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(context, 6f) }
                 setOnClickListener {
+                    // UI-024: Skip no-op re-tap on already selected chip
+                    if (item == currentSelected) return@setOnClickListener
                     currentSelected = item
                     refreshChips()
-                    app.hapticEngine.playUiTick(app.settingsStore.current)
                     onSelected(item)
+                    if (playHaptic) {
+                        app.hapticEngine.playUiTick(app.settingsStore.current)
+                    }
                 }
             }
             chipViews.add(item to tv)
@@ -308,11 +447,26 @@ object UiKit {
         refreshChips()
 
         scroll.addView(row)
+        // UI-024: Smoothly scroll active chip into view on initial open
+        scroll.post {
+            val selView = chipViews.firstOrNull { it.first == currentSelected }?.second
+            if (selView != null && scroll.width > 0) {
+                val targetX = (selView.left - (scroll.width - selView.width) / 2).coerceAtLeast(0)
+                scroll.scrollTo(targetX, 0)
+            }
+        }
         box.addView(scroll)
         return box
     }
 
-    fun darkEditText(context: Context, app: GetimeApp, hint: String, initial: String = "", numeric: Boolean = false): EditText {
+    fun darkEditText(
+        context: Context,
+        app: GetimeApp,
+        hint: String,
+        initial: String = "",
+        numeric: Boolean = false,
+        maxLength: Int = 120
+    ): EditText {
         return EditText(context).apply {
             setHint(hint)
             setText(initial)
@@ -320,21 +474,49 @@ object UiKit {
             setTextColor(TEXT_PRIMARY)
             textSize = 13.5f
             typeface = if (numeric) app.fontManager.mono(500) else app.fontManager.uiRegular(450)
-            if (numeric) inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            // UI-028: Use maxLines=1 instead of isSingleLine=true so numeric inputType is never clobbered
+            maxLines = 1
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            inputType = if (numeric) {
+                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            } else {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            }
+            filters = arrayOf(InputFilter.LengthFilter(maxLength))
             background = roundedBox(context, 0xFF141414.toInt(), BORDER_HAIRLINE, 10f)
-            setPadding(dp(context, 12f), dp(context, 9f), dp(context, 12f), dp(context, 9f))
-            isSingleLine = true
+            minimumHeight = dp(context, 44f)
+            setPadding(dp(context, 12f), dp(context, 10f), dp(context, 12f), dp(context, 10f))
         }
     }
 
+    /**
+     * UI-025: Safe clipboard copy preventing TransactionTooLargeException on huge exports
+     * and avoiding duplicate Toast on Android 13+ (which displays its own clipboard overlay).
+     */
     fun copyToClipboard(context: Context, label: String, text: String) {
-        val cm = context.getSystemService(ClipboardManager::class.java)
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        Toast.makeText(context, "クリップボードにコピーしました", Toast.LENGTH_SHORT).show()
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return
+        val wasTruncated = text.length > MAX_CLIPBOARD_CHARS
+        val payload = if (wasTruncated) {
+            text.substring(0, MAX_CLIPBOARD_CHARS) + "\n...(省略されました)"
+        } else {
+            text
+        }
+        try {
+            cm.setPrimaryClip(ClipData.newPlainText(label, payload))
+            if (wasTruncated) {
+                Toast.makeText(context, "データ量が大きいため先頭部分をコピーしました", Toast.LENGTH_SHORT).show()
+            } else if (Build.VERSION.SDK_INT < 33) {
+                Toast.makeText(context, "クリップボードにコピーしました", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Exception) {
+            Toast.makeText(context, "クリップボードへのコピーに失敗しました", Toast.LENGTH_SHORT).show()
+        }
     }
 
+    /**
+     * UI-030: Alpha-safe WCAG 2.1 luminance check.
+     */
     fun isLight(color: Int): Boolean {
-        val lum = 0.299 * Color.red(color) + 0.587 * Color.green(color) + 0.114 * Color.blue(color)
-        return lum > 158.0
+        return TactilePusherView.bestContrastTextOn(color or 0xFF000000.toInt()) == Color.BLACK
     }
 }

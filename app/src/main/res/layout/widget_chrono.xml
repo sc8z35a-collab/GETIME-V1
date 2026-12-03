@@ -1,24 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/widget_root"
+    android:id="@android:id/background"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content"
+    android:layout_height="match_parent"
     android:minHeight="52dp"
     android:background="@drawable/bg_widget_pill"
+    android:clipToOutline="true"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="16dp"
-    android:paddingEnd="10dp"
-    android:paddingTop="8dp"
-    android:paddingBottom="8dp">
+    android:paddingStart="14dp"
+    android:paddingEnd="8dp"
+    android:paddingTop="4dp"
+    android:paddingBottom="4dp">
 
     <ImageView
         android:id="@+id/widget_dot"
         android:layout_width="8dp"
         android:layout_height="8dp"
         android:layout_marginEnd="10dp"
-        android:src="@drawable/ic_widget_dot_idle"
-        android:contentDescription="status" />
+        android:importantForAccessibility="no"
+        android:src="@drawable/ic_widget_dot_active" />
 
     <LinearLayout
         android:id="@+id/widget_time_area"
@@ -32,57 +33,69 @@
             android:id="@+id/widget_mode_label"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="GETIME"
-            android:textColor="#88FFFFFF"
-            android:textSize="9sp"
-            android:letterSpacing="0.14"
-            android:singleLine="true" />
+            android:text="@string/app_name"
+            android:textColor="#99FFFFFF"
+            android:textSize="10sp"
+            android:letterSpacing="0.12"
+            android:maxLines="1"
+            android:ellipsize="end" />
 
         <Chronometer
             android:id="@+id/widget_chronometer"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layoutDirection="ltr"
             android:fontFamily="monospace"
             android:fontFeatureSettings="tnum"
             android:textColor="#FFFFFF"
-            android:textSize="20sp"
+            android:textSize="19sp"
             android:visibility="gone"
-            android:singleLine="true" />
+            android:maxLines="1"
+            android:ellipsize="end" />
 
         <TextView
             android:id="@+id/widget_static_time"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layoutDirection="ltr"
             android:fontFamily="monospace"
             android:fontFeatureSettings="tnum"
-            android:text="00:00.00"
+            android:text="@string/widget_default_time"
             android:textColor="#FFFFFF"
-            android:textSize="20sp"
-            android:singleLine="true" />
+            android:textSize="19sp"
+            android:maxLines="1"
+            android:ellipsize="end" />
     </LinearLayout>
 
     <TextView
         android:id="@+id/widget_btn_lap"
-        android:layout_width="38dp"
-        android:layout_height="34dp"
-        android:layout_marginEnd="4dp"
+        android:layout_width="wrap_content"
+        android:layout_height="48dp"
+        android:minWidth="48dp"
+        android:paddingStart="6dp"
+        android:paddingEnd="6dp"
         android:gravity="center"
-        android:text="LAP"
-        android:textColor="#B3FFFFFF"
-        android:textSize="10sp"
+        android:text="@string/widget_lap"
+        android:textColor="#CCFFFFFF"
+        android:textSize="11sp"
         android:letterSpacing="0.06"
-        android:singleLine="true" />
+        android:maxLines="1"
+        android:ellipsize="end" />
 
     <TextView
         android:id="@+id/widget_btn_toggle"
-        android:layout_width="54dp"
-        android:layout_height="34dp"
+        android:layout_width="wrap_content"
+        android:layout_height="48dp"
+        android:minWidth="52dp"
+        android:paddingStart="6dp"
+        android:paddingEnd="6dp"
         android:gravity="center"
-        android:text="START"
+        android:text="@string/widget_start"
         android:textColor="#FF5500"
-        android:textSize="10sp"
+        android:textSize="11sp"
         android:textStyle="bold"
         android:letterSpacing="0.08"
-        android:singleLine="true" />
+        android:maxLines="1"
+        android:ellipsize="end" />
 
 </LinearLayout>

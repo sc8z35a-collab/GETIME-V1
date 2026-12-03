@@ -1,41 +1,65 @@
 package com.getime.v1.system
 
+import android.app.Notification
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.getime.v1.GetimeApp
+import com.getime.v1.R
 import com.getime.v1.engine.ChronoEvent
 import com.getime.v1.engine.ChronoListener
 import com.getime.v1.engine.ChronoSnapshot
+import com.getime.v1.model.AppMode
+import com.getime.v1.model.AppSettings
+import com.getime.v1.model.FontChoice
+import com.getime.v1.model.IntervalPhase
 import com.getime.v1.model.PrecisionMode
 import com.getime.v1.model.RunState
+import com.getime.v1.model.TimeCharBuffer
 import com.getime.v1.model.TimeFormatter
 import com.getime.v1.ui.MainActivity
+import com.getime.v1.ui.view.TactilePusherView
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
  * Pure-black translucent minimal pill floating stopwatch overlay.
- * Fixes:
- * - BUG-08: Always dispatches ChronoListener callbacks onto mainHandler (zero CalledFromWrongThreadException).
- * - BUG-09: Clamps drag coordinates safely inside visible screen bounds & uses cancellable Choreographer snap.
- * - BUG-10: Explicit START_NOT_STICKY & guarded WindowManager.addView() against revoked overlay permission.
+ * Fixes OS-48..57:
+ * - onConfigurationChanged() refreshes density and re-clamps position on rotation/fold/split-screen
+ * - Tracks isViewAdded boolean & removes view via removeViewImmediate() (zero zombie pill leak)
+ * - Runs as specialUse FGS + onTimeout() so Android 16/17 & HyperOS 3 never kill active overlay
+ * - Uses WindowManager.currentWindowMetrics + displayCutout/systemBars insets + SHORT_EDGES cutout mode
+ * - Re-clamps layout & flips controlsBar above pill near bottom edge when expanding or resizing S+/S-
+ * - Multi-touch activePointerId, cancels pendingSingleTap on drag/long-press, STOPWATCH-only double-tap Lap,
+ *   instant single-tap in Timer/Interval, performClick() accessibility
+ * - Real frameTimeNanos dt (refresh-rate-independent snap/flash), 1Hz throttle in SECONDS mode
+ * - Dynamic pill width measured from textPaint, cached Typeface, zero-alloc TimeCharBuffer drawText
+ * - Observes SettingsStore, emits overlay running state to GetimeApp, FLAG_WATCH_OUTSIDE_TOUCH collapses controls,
+ *   persists normalized (xFraction, yFraction) position across restarts, >= 42dp chips & PRESTART/Overtime/REST colors
  */
 class FloatingOverlayService : Service(), ChronoListener {
 
@@ -47,101 +71,175 @@ class FloatingOverlayService : Service(), ChronoListener {
 
     private val choreographer = Choreographer.getInstance()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var isViewAdded = false
+    private var foregroundStarted = false
     private var frameLoopActive = false
+    private var lastFrameNanos = 0L
+    private var lastSecDrawn = Long.MIN_VALUE
     private var flashPulse = 0f
     private var controlsVisible = false
+    private var controlsAbove = false
 
-    // Cancellable edge snap state (BUG-09 fix)
+    // Time-based edge snap state (refresh-rate-independent, OS-54)
     private var snapActive = false
     private var snapStartX = 0
     private var snapTargetX = 0
     private var snapProgress = 1f
 
+    private val settingsListener: (AppSettings) -> Unit = { _ ->
+        mainHandler.post {
+            if (!isRunning || !::pillView.isInitialized) return@post
+            pillView.invalidateSizeAndRedraw()
+            reclampWindowBounds(snapToEdgeAfter = false)
+        }
+    }
+
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!frameLoopActive) return
+            if (!frameLoopActive || !isViewAdded) return
+            val dt = if (lastFrameNanos == 0L) 1f / 60f
+            else ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+            lastFrameNanos = frameTimeNanos
+
             val app = GetimeApp.get(this@FloatingOverlayService)
-            val snap = app.engine.tick()
+            // OS-54: Avoid duplicate engine.tick() contention when MainActivity is foregrounded
+            val snap = if (app.isActivityInForeground) app.engine.snapshot() else app.engine.tick()
+            val settings = app.settingsStore.current
+
             if (flashPulse > 0f) {
-                flashPulse = (flashPulse - 0.06f).coerceAtLeast(0f)
+                flashPulse = (flashPulse - dt * 3.8f).coerceAtLeast(0f)
             }
-            if (snapActive && ::rootContainer.isInitialized && rootContainer.isAttachedToWindow) {
-                snapProgress = (snapProgress + 0.10f).coerceAtMost(1f)
+            if (snapActive && ::rootContainer.isInitialized && isViewAdded) {
+                snapProgress = (snapProgress + dt * 5.2f).coerceAtMost(1f)
                 val ease = 1f - (1f - snapProgress) * (1f - snapProgress) * (1f - snapProgress)
                 layoutParams.x = (snapStartX + (snapTargetX - snapStartX) * ease).roundToInt()
-                try {
-                    wm.updateViewLayout(rootContainer, layoutParams)
-                } catch (_: Throwable) {
+                safeUpdateViewLayout()
+                if (snapProgress >= 1f) {
+                    snapActive = false
+                    persistNormalizedPosition(app)
                 }
-                if (snapProgress >= 1f) snapActive = false
             }
 
-            pillView.updateSnapshot(snap, flashPulse)
+            // OS-54: Throttle canvas redraws to 1 Hz in SECONDS precision when idle of animations
+            val isSecOnly = settings.precisionMode == PrecisionMode.SECONDS
+            val curSec = Math.floorDiv(snap.displayNanos, TimeFormatter.NANOS_PER_SECOND)
+            if (!isSecOnly || flashPulse > 0f || snapActive || curSec != lastSecDrawn || snap.state != RunState.RUNNING) {
+                lastSecDrawn = curSec
+                pillView.updateSnapshot(snap, flashPulse)
+            }
 
             if (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART || flashPulse > 0f || snapActive) {
                 choreographer.postFrameCallback(this)
             } else {
                 frameLoopActive = false
+                lastFrameNanos = 0L
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // BUG-10 fix: never auto-restart as zombie if OS kills service or permission is revoked
-        if (!Settings.canDrawOverlays(this)) {
-            stopSelf()
+        // OS-50: Fulfill specialUse FGS contract so Android 16/17 & HyperOS 3 never kill active overlay
+        ensureForeground()
+        if (!Settings.canDrawOverlays(this) || !isViewAdded) {
+            stopSelf(startId)
         }
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf(startId)
+    }
+
     override fun onCreate() {
         super.onCreate()
+        ensureForeground()
+        val app = GetimeApp.get(this)
         if (!Settings.canDrawOverlays(this)) {
             isRunning = false
+            app.notifyOverlayRunningChanged(false)
             stopSelf()
             return
         }
         wm = getSystemService(WindowManager::class.java)
-        val app = GetimeApp.get(this)
 
-        val density = resources.displayMetrics.density
-        rootContainer = LinearLayout(this).apply {
+        rootContainer = object : LinearLayout(this) {
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                // OS-56d: Collapse controlsBar when user taps anywhere outside the overlay
+                if (event.actionMasked == MotionEvent.ACTION_OUTSIDE && controlsVisible) {
+                    setControlsBarVisible(false)
+                    return true
+                }
+                return super.onTouchEvent(event)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
         pillView = FloatingPillCanvasView(this, app)
-        controlsBar = buildMiniControlsBar(app, density).apply {
+        controlsBar = buildMiniControlsBar(app).apply {
             visibility = View.GONE
         }
 
         rootContainer.addView(pillView)
         rootContainer.addView(controlsBar)
 
+        val safeRect = computeSafeDisplayRect()
+        val settings = app.settingsStore.current
+        val d = resources.displayMetrics.density
+        val defaultX = safeRect.left + (12 * d).roundToInt()
+        val defaultY = safeRect.top + (80 * d).roundToInt()
+        val initX = if (settings.floatingPillXFraction >= 0f) {
+            safeRect.left + (settings.floatingPillXFraction * (safeRect.width() - (156 * d))).roundToInt()
+        } else defaultX
+        val initY = if (settings.floatingPillYFraction >= 0f) {
+            safeRect.top + (settings.floatingPillYFraction * (safeRect.height() - (48 * d))).roundToInt()
+        } else defaultY
+
         layoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (16 * density).roundToInt()
-            y = (120 * density).roundToInt()
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            x = initX.coerceIn(safeRect.left, (safeRect.right - (120 * d).roundToInt()).coerceAtLeast(safeRect.left))
+            y = initY.coerceIn(safeRect.top, (safeRect.bottom - (44 * d).roundToInt()).coerceAtLeast(safeRect.top))
         }
 
-        attachPillTouchHandlers(app, density)
+        attachPillTouchHandlers(app)
         try {
             wm.addView(rootContainer, layoutParams)
+            isViewAdded = true
             isRunning = true
-        } catch (_: Throwable) {
+            app.notifyOverlayRunningChanged(true)
+        } catch (_: Exception) {
+            isViewAdded = false
             isRunning = false
+            app.notifyOverlayRunningChanged(false)
             stopSelf()
             return
         }
+
         app.engine.addListener(this)
+        app.settingsStore.addListener(settingsListener)
         pillView.updateSnapshot(app.engine.snapshot(), 0f)
+        reclampWindowBounds(snapToEdgeAfter = false)
         ensureFrameLoop()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // OS-48: Refresh density & re-clamp position immediately on rotation / fold / DPI change
+        snapActive = false
+        if (::pillView.isInitialized) {
+            pillView.invalidateSizeAndRedraw()
+        }
+        reclampWindowBounds(snapToEdgeAfter = true)
     }
 
     override fun onDestroy() {
@@ -149,26 +247,38 @@ class FloatingOverlayService : Service(), ChronoListener {
         snapActive = false
         choreographer.removeFrameCallback(frameCallback)
         mainHandler.removeCallbacksAndMessages(null)
+        val app = GetimeApp.get(this)
         try {
-            GetimeApp.get(this).engine.removeListener(this)
-        } catch (_: Throwable) {
+            app.engine.removeListener(this)
+            app.settingsStore.removeListener(settingsListener)
+        } catch (_: Exception) {
         }
-        if (::rootContainer.isInitialized && rootContainer.isAttachedToWindow) {
+        // OS-49: Always remove added view via removeViewImmediate regardless of isAttachedToWindow
+        if (isViewAdded && ::rootContainer.isInitialized) {
+            isViewAdded = false
             try {
-                wm.removeView(rootContainer)
-            } catch (_: Throwable) {
+                wm.removeViewImmediate(rootContainer)
+            } catch (_: Exception) {
+            }
+        }
+        if (foregroundStarted) {
+            foregroundStarted = false
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
             }
         }
         isRunning = false
+        app.notifyOverlayRunningChanged(false)
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStateChanged(snapshot: ChronoSnapshot) {
-        // BUG-08 fix: always marshal onto main thread
         mainHandler.post {
             if (!isRunning || !::pillView.isInitialized) return@post
+            lastSecDrawn = Long.MIN_VALUE
             pillView.updateSnapshot(snapshot, flashPulse)
             ensureFrameLoop()
         }
@@ -184,15 +294,133 @@ class FloatingOverlayService : Service(), ChronoListener {
         }
     }
 
+    private fun ensureForeground() {
+        if (foregroundStarted) return
+        try {
+            val openIntent = PendingIntent.getActivity(
+                this,
+                301,
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = Notification.Builder(this, GetimeApp.CHANNEL_LIVE_CHRONO)
+                .setSmallIcon(R.drawable.ic_chrono_stat)
+                .setContentTitle("GETIME · フローティング小窓")
+                .setContentText("画面上にミニマルタイマーを表示中")
+                .setContentIntent(openIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .build()
+            startForeground(
+                OVERLAY_NOTIFICATION_ID,
+                notif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+            foregroundStarted = true
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * OS-51: Safe visible bounds using WindowManager.currentWindowMetrics + systemBars + displayCutout insets.
+     */
+    private fun computeSafeDisplayRect(): Rect {
+        val metrics = wm.currentWindowMetrics
+        val bounds = Rect(metrics.bounds)
+        val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+            WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+        )
+        val d = resources.displayMetrics.density
+        val pad = (6 * d).roundToInt()
+        val left = bounds.left + insets.left + pad
+        val top = bounds.top + insets.top + pad
+        val right = (bounds.right - insets.right - pad).coerceAtLeast(left + 1)
+        val bottom = (bounds.bottom - insets.bottom - pad).coerceAtLeast(top + 1)
+        return Rect(left, top, right, bottom)
+    }
+
+    private fun setControlsBarVisible(visible: Boolean) {
+        if (controlsVisible == visible) return
+        controlsVisible = visible
+        val safeRect = computeSafeDisplayRect()
+        val d = resources.displayMetrics.density
+        val estBarH = (56 * d).roundToInt()
+        val nearBottom = (layoutParams.y + rootContainer.height + estBarH) > safeRect.bottom
+
+        // OS-52: Flip controlsBar ABOVE pillView when near bottom edge so controls stay accessible
+        if (visible && nearBottom != controlsAbove) {
+            controlsAbove = nearBottom
+            rootContainer.removeAllViews()
+            if (controlsAbove) {
+                rootContainer.addView(controlsBar)
+                rootContainer.addView(pillView)
+            } else {
+                rootContainer.addView(pillView)
+                rootContainer.addView(controlsBar)
+            }
+        }
+        controlsBar.visibility = if (visible) View.VISIBLE else View.GONE
+        reclampWindowBounds(snapToEdgeAfter = false)
+    }
+
+    private fun reclampWindowBounds(snapToEdgeAfter: Boolean) {
+        if (!isViewAdded || !::rootContainer.isInitialized) return
+        rootContainer.post {
+            if (!isViewAdded) return@post
+            val safeRect = computeSafeDisplayRect()
+            val d = resources.displayMetrics.density
+            rootContainer.measure(
+                View.MeasureSpec.makeMeasureSpec(safeRect.width(), View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(safeRect.height(), View.MeasureSpec.AT_MOST)
+            )
+            val viewW = maxOf(rootContainer.width, rootContainer.measuredWidth, (120 * d).roundToInt())
+            val viewH = maxOf(rootContainer.height, rootContainer.measuredHeight, (44 * d).roundToInt())
+            val maxX = (safeRect.right - viewW).coerceAtLeast(safeRect.left)
+            val maxY = (safeRect.bottom - viewH).coerceAtLeast(safeRect.top)
+            layoutParams.x = layoutParams.x.coerceIn(safeRect.left, maxX)
+            layoutParams.y = layoutParams.y.coerceIn(safeRect.top, maxY)
+            safeUpdateViewLayout()
+            if (snapToEdgeAfter) {
+                startSnapToEdge()
+            }
+        }
+    }
+
+    private fun persistNormalizedPosition(app: GetimeApp) {
+        if (!isViewAdded) return
+        val safeRect = computeSafeDisplayRect()
+        val viewW = rootContainer.width.coerceAtLeast(1)
+        val viewH = rootContainer.height.coerceAtLeast(1)
+        val spanX = (safeRect.width() - viewW).coerceAtLeast(1)
+        val spanY = (safeRect.height() - viewH).coerceAtLeast(1)
+        val fx = ((layoutParams.x - safeRect.left).toFloat() / spanX.toFloat()).coerceIn(0f, 1f)
+        val fy = ((layoutParams.y - safeRect.top).toFloat() / spanY.toFloat()).coerceIn(0f, 1f)
+        app.settingsStore.update {
+            it.copy(floatingPillXFraction = fx, floatingPillYFraction = fy)
+        }
+    }
+
+    private fun safeUpdateViewLayout() {
+        if (!isViewAdded) return
+        try {
+            wm.updateViewLayout(rootContainer, layoutParams)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun ensureFrameLoop() {
         val snap = GetimeApp.get(this).engine.snapshot()
         if (!frameLoopActive && (snap.state == RunState.RUNNING || snap.state == RunState.PRESTART || flashPulse > 0f || snapActive)) {
             frameLoopActive = true
+            lastFrameNanos = 0L
             choreographer.postFrameCallback(frameCallback)
         }
     }
 
-    private fun attachPillTouchHandlers(app: GetimeApp, density: Float) {
+    private fun attachPillTouchHandlers(app: GetimeApp) {
+        var activePointerId = MotionEvent.INVALID_POINTER_ID
         var initialX = 0
         var initialY = 0
         var downRawX = 0f
@@ -202,19 +430,25 @@ class FloatingOverlayService : Service(), ChronoListener {
         var lastTapMs = 0L
         var pendingSingleTap: Runnable? = null
 
+        val cancelPendingSingleTap = {
+            pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
+            pendingSingleTap = null
+        }
+
         val longPressRunnable = Runnable {
             longPressed = true
-            controlsVisible = !controlsVisible
-            controlsBar.visibility = if (controlsVisible) View.VISIBLE else View.GONE
+            cancelPendingSingleTap()
+            lastTapMs = 0L
+            setControlsBarVisible(!controlsVisible)
             app.hapticEngine.playUiTick(app.settingsStore.current)
         }
 
-        val dragThreshold = 8f * density
-
-        pillView.setOnTouchListener { _, ev ->
+        pillView.setOnTouchListener { v, ev ->
+            val dragThreshold = 8f * resources.displayMetrics.density
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    snapActive = false // BUG-09 fix: cancel any active edge snap immediately on touch
+                    snapActive = false
+                    activePointerId = ev.getPointerId(0)
                     initialX = layoutParams.x
                     initialY = layoutParams.y
                     downRawX = ev.rawX
@@ -224,45 +458,71 @@ class FloatingOverlayService : Service(), ChronoListener {
                     mainHandler.postDelayed(longPressRunnable, 420L)
                     true
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    // OS-53: Ignore secondary fingers so rawX/rawY never teleports pill
+                    true
+                }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = ev.rawX - downRawX
-                    val dy = ev.rawY - downRawY
+                    val idx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) ev.findPointerIndex(activePointerId) else -1
+                    if (idx < 0) return@setOnTouchListener true
+                    val curRawX = ev.getRawX(idx)
+                    val curRawY = ev.getRawY(idx)
+                    val dx = curRawX - downRawX
+                    val dy = curRawY - downRawY
                     if (!isDragging && (abs(dx) > dragThreshold || abs(dy) > dragThreshold)) {
                         isDragging = true
                         mainHandler.removeCallbacks(longPressRunnable)
+                        // OS-53: Cancel any armed single-tap before dragging starts
+                        cancelPendingSingleTap()
+                        lastTapMs = 0L
                     }
                     if (isDragging) {
-                        val metrics = resources.displayMetrics
-                        val viewW = rootContainer.width.coerceAtLeast((120 * density).roundToInt())
-                        val viewH = rootContainer.height.coerceAtLeast((44 * density).roundToInt())
-                        val minY = (36 * density).roundToInt()
-                        val maxY = (metrics.heightPixels - viewH - (48 * density).roundToInt()).coerceAtLeast(minY)
-                        val maxX = (metrics.widthPixels - viewW).coerceAtLeast(0)
-                        layoutParams.x = (initialX + dx).roundToInt().coerceIn(0, maxX)
-                        layoutParams.y = (initialY + dy).roundToInt().coerceIn(minY, maxY)
-                        try {
-                            wm.updateViewLayout(rootContainer, layoutParams)
-                        } catch (_: Throwable) {
-                        }
+                        val safeRect = computeSafeDisplayRect()
+                        val d = resources.displayMetrics.density
+                        val viewW = rootContainer.width.coerceAtLeast((120 * d).roundToInt())
+                        val viewH = rootContainer.height.coerceAtLeast((44 * d).roundToInt())
+                        val maxX = (safeRect.right - viewW).coerceAtLeast(safeRect.left)
+                        val maxY = (safeRect.bottom - viewH).coerceAtLeast(safeRect.top)
+                        layoutParams.x = (initialX + dx).roundToInt().coerceIn(safeRect.left, maxX)
+                        layoutParams.y = (initialY + dy).roundToInt().coerceIn(safeRect.top, maxY)
+                        safeUpdateViewLayout()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val idx = ev.actionIndex
+                    if (ev.getPointerId(idx) == activePointerId) {
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        if (isDragging) startSnapToEdge()
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (isDragging) {
-                        startSnapToEdge(density)
+                        startSnapToEdge()
                     } else if (!longPressed && ev.actionMasked == MotionEvent.ACTION_UP) {
+                        v.performClick()
+                        val isStopwatch = app.engine.currentMode() == AppMode.STOPWATCH
                         val now = SystemClock.uptimeMillis()
-                        if (now - lastTapMs < 240L) {
-                            pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
-                            pendingSingleTap = null
+                        if (isStopwatch && now - lastTapMs < 240L) {
+                            cancelPendingSingleTap()
                             lastTapMs = 0L
-                            app.engine.recordLap()
-                            flashPulse = 1f
+                            // OS-53: Record lap only in STOPWATCH; ChronoListener.onEvent(LAP) triggers single flash
+                            if (app.engine.recordLap() != null) {
+                                ensureFrameLoop()
+                            }
+                        } else if (!isStopwatch) {
+                            // OS-53: Zero 240ms tap delay in Timer/Interval modes
+                            lastTapMs = 0L
+                            app.engine.toggleStartPause()
                             ensureFrameLoop()
                         } else {
                             lastTapMs = now
                             val single = Runnable {
+                                pendingSingleTap = null
                                 app.engine.toggleStartPause()
                                 ensureFrameLoop()
                             }
@@ -277,45 +537,57 @@ class FloatingOverlayService : Service(), ChronoListener {
         }
     }
 
-    private fun startSnapToEdge(density: Float) {
-        val screenW = resources.displayMetrics.widthPixels
-        val margin = (10 * density).roundToInt()
-        val viewW = rootContainer.width.coerceAtLeast((130 * density).roundToInt())
+    private fun startSnapToEdge() {
+        val safeRect = computeSafeDisplayRect()
+        val d = resources.displayMetrics.density
+        val viewW = rootContainer.width.coerceAtLeast((130 * d).roundToInt())
         val center = layoutParams.x + viewW / 2
         snapStartX = layoutParams.x
-        snapTargetX = if (center < screenW / 2) margin else (screenW - viewW - margin).coerceAtLeast(margin)
+        snapTargetX = if (center < safeRect.centerX()) {
+            safeRect.left
+        } else {
+            (safeRect.right - viewW).coerceAtLeast(safeRect.left)
+        }
         snapProgress = 0f
         snapActive = true
         ensureFrameLoop()
     }
 
-    private fun buildMiniControlsBar(app: GetimeApp, density: Float): LinearLayout {
+    private fun buildMiniControlsBar(app: GetimeApp): LinearLayout {
+        val d = resources.displayMetrics.density
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            val padH = (6 * density).roundToInt()
-            val padV = (4 * density).roundToInt()
+            val padH = (6 * d).roundToInt()
+            val padV = (4 * d).roundToInt()
             setPadding(padH, padV, padH, padV)
             background = android.graphics.drawable.GradientDrawable().apply {
                 setColor(0xEB0A0A0A.toInt())
-                cornerRadius = 16 * density
-                setStroke((1 * density).roundToInt(), 0x44FFFFFF)
+                cornerRadius = 20 * d
+                setStroke((1 * d).roundToInt(), 0x44FFFFFF)
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (6 * density).roundToInt() }
+            ).apply {
+                topMargin = (6 * d).roundToInt()
+                bottomMargin = (6 * d).roundToInt()
+            }
         }
 
-        fun makeChip(label: String, color: Int = 0xFFFFFFFF.toInt(), onClick: () -> Unit): TextView {
+        // OS-57: >= 42dp touch targets & DIP text sizing consistent with pill Canvas scaling
+        fun makeChip(label: String, desc: String, color: Int = Color.WHITE, onClick: () -> Unit): TextView {
             return TextView(this).apply {
                 text = label
-                textSize = 11f
+                contentDescription = desc
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
                 setTextColor(color)
                 typeface = app.fontManager.mono(550)
-                val pH = (8 * density).roundToInt()
-                val pV = (4 * density).roundToInt()
-                setPadding(pH, pV, pH, pV)
+                gravity = Gravity.CENTER
+                minWidth = (42 * d).roundToInt()
+                minHeight = (42 * d).roundToInt()
+                val pH = (8 * d).roundToInt()
+                setPadding(pH, 0, pH, 0)
                 setOnClickListener {
                     app.hapticEngine.playUiTick(app.settingsStore.current)
                     onClick()
@@ -323,27 +595,29 @@ class FloatingOverlayService : Service(), ChronoListener {
             }
         }
 
-        bar.addView(makeChip("S-") {
+        bar.addView(makeChip("S-", "小窓を縮小") {
             app.settingsStore.update { it.copy(floatingPillScale = (it.floatingPillScale - 0.1f).coerceIn(0.75f, 1.45f)) }
-            pillView.requestLayout()
-            pillView.invalidate()
         })
-        bar.addView(makeChip("S+") {
+        bar.addView(makeChip("S+", "小窓を拡大") {
             app.settingsStore.update { it.copy(floatingPillScale = (it.floatingPillScale + 0.1f).coerceIn(0.75f, 1.45f)) }
-            pillView.requestLayout()
-            pillView.invalidate()
         })
-        bar.addView(makeChip("α") {
+        bar.addView(makeChip("α", "透明度切替") {
             app.settingsStore.update {
                 val next = if (it.floatingPillAlpha > 0.85f) 0.60f else if (it.floatingPillAlpha > 0.55f) 0.38f else 0.92f
                 it.copy(floatingPillAlpha = next)
             }
-            pillView.invalidate()
         })
-        bar.addView(makeChip("開く") {
-            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        bar.addView(makeChip("開く", "メイン画面を開く") {
+            setControlsBarVisible(false)
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                )
+            } catch (_: Exception) {
+            }
         })
-        bar.addView(makeChip("✕", 0xFFFF5500.toInt()) {
+        bar.addView(makeChip("✕", "小窓を閉じる", 0xFFFF5500.toInt()) {
             stopSelf()
         })
 
@@ -355,72 +629,155 @@ class FloatingOverlayService : Service(), ChronoListener {
         private val app: GetimeApp
     ) : View(context) {
 
-        private val density = resources.displayMetrics.density
+        private val density: Float
+            get() = resources.displayMetrics.density
+
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { fontFeatureSettings = "tnum" }
+        private val reusableFm = Paint.FontMetrics()
+        private val timeBuf = TimeCharBuffer()
+        private val combinedChars = CharArray(48)
         private val rect = RectF()
+
+        private var cachedFontChoice: FontChoice? = null
+        private var cachedTypeface: Typeface? = null
+        private var lastCharCount: Int = 0
+
         private var snap: ChronoSnapshot = app.engine.snapshot()
         private var flash = 0f
+
+        init {
+            isClickable = true
+            layoutDirection = LAYOUT_DIRECTION_LTR
+            contentDescription = "フローティング計測ピル"
+        }
+
+        override fun performClick(): Boolean {
+            return super.performClick()
+        }
+
+        fun invalidateSizeAndRedraw() {
+            requestLayout()
+            invalidate()
+        }
 
         fun updateSnapshot(s: ChronoSnapshot, flashAmt: Float) {
             snap = s
             flash = flashAmt
+            val len = formatCombinedIntoChars(app.settingsStore.current)
+            if (len != lastCharCount) {
+                lastCharCount = len
+                requestLayout()
+            }
             invalidate()
         }
 
+        private fun ensureTypeface(choice: FontChoice) {
+            if (choice != cachedFontChoice || cachedTypeface == null) {
+                cachedFontChoice = choice
+                cachedTypeface = app.fontManager.getTypeface(choice, 500, 18)
+                textPaint.typeface = cachedTypeface
+            }
+        }
+
+        private fun formatCombinedIntoChars(settings: AppSettings): Int {
+            val prec = if (settings.precisionMode == PrecisionMode.SECONDS) PrecisionMode.SECONDS else PrecisionMode.HUNDREDTHS
+            val roundUp = snap.mode != AppMode.STOPWATCH && !snap.isOvertime && snap.state == RunState.RUNNING
+            TimeFormatter.formatInto(snap.displayNanos, prec, settings.hourDisplayMode, timeBuf, roundUpForCountdown = roundUp)
+            var p = 0
+            if (timeBuf.daysLen > 0) {
+                System.arraycopy(timeBuf.daysChars, 0, combinedChars, p, timeBuf.daysLen)
+                p += timeBuf.daysLen
+                combinedChars[p++] = ' '
+            }
+            System.arraycopy(timeBuf.mainChars, 0, combinedChars, p, timeBuf.mainLen)
+            p += timeBuf.mainLen
+            if (timeBuf.fracLen > 0) {
+                System.arraycopy(timeBuf.fracChars, 0, combinedChars, p, timeBuf.fracLen)
+                p += timeBuf.fracLen
+            }
+            return p
+        }
+
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val scale = app.settingsStore.current.floatingPillScale
-            val w = (156 * density * scale).roundToInt()
-            val h = (42 * density * scale).roundToInt()
-            setMeasuredDimension(w, h)
+            val settings = app.settingsStore.current
+            val scale = settings.floatingPillScale
+            val d = density
+            ensureTypeface(settings.fontChoice)
+            textPaint.textSize = 15.5f * d * scale
+            val len = formatCombinedIntoChars(settings)
+            lastCharCount = len
+            val textW = textPaint.measureText(combinedChars, 0, len)
+            // OS-55: Dynamic pill width adapts cleanly to HH:MM:SS.cc & negative overtime
+            val desiredW = maxOf(148f * d * scale, (32f * d * scale) + textW + (16f * d * scale)).roundToInt()
+            val desiredH = (42f * d * scale).roundToInt()
+            setMeasuredDimension(desiredW, desiredH)
         }
 
         override fun onDraw(canvas: Canvas) {
             val settings = app.settingsStore.current
             val scale = settings.floatingPillScale
+            val d = density
             val w = width.toFloat()
             val h = height.toFloat()
-            val stroke = 1f * density
+            if (w <= 0f || h <= 0f) return
+
+            val stroke = 1f * d
             rect.set(stroke, stroke, w - stroke, h - stroke)
 
-            val alphaInt = (settings.floatingPillAlpha * 255f).roundToInt().coerceIn(80, 250)
+            // OS-57: Match full 0.30..1.0 alpha range (77..255)
+            val alphaInt = (settings.floatingPillAlpha * 255f).roundToInt().coerceIn(77, 255)
             bgPaint.color = (alphaInt shl 24) or 0x000000
             canvas.drawRoundRect(rect, h / 2f, h / 2f, bgPaint)
 
-            val accent = settings.activeAccentColor
+            val safeAccent = TactilePusherView.ensureReadableAgainstBg(settings.activeAccentColor, Color.BLACK, Color.WHITE)
             borderPaint.strokeWidth = stroke * (1f + flash * 0.9f)
             borderPaint.color = if (flash > 0.05f) {
                 val a = (80 + flash * 175).roundToInt().coerceIn(0, 255)
-                (a shl 24) or (accent and 0x00FFFFFF)
+                (a shl 24) or (safeAccent and 0x00FFFFFF)
+            } else if (snap.isOvertime) {
+                (0x99 shl 24) or (safeAccent and 0x00FFFFFF)
             } else {
                 0x3DFFFFFF
             }
             canvas.drawRoundRect(rect, h / 2f, h / 2f, borderPaint)
 
-            val dotR = 3.5f * density * scale
-            val dotX = 16f * density * scale
+            // OS-57: Differentiate PRESTART, Overtime, REST, PAUSED, and IDLE dot/text colors
+            val dotR = 3.5f * d * scale
+            val dotX = 16f * d * scale
             val dotY = h / 2f
-            dotPaint.color = when (snap.state) {
-                RunState.RUNNING, RunState.PRESTART -> accent
-                RunState.PAUSED -> 0x99FFFFFF.toInt()
+            dotPaint.color = when {
+                snap.state == RunState.PRESTART -> 0xFFFFD000.toInt()
+                snap.isOvertime -> safeAccent
+                snap.state == RunState.RUNNING && snap.mode == AppMode.INTERVAL && snap.intervalPhase == IntervalPhase.REST ->
+                    0xFFCFD8DC.toInt()
+                snap.state == RunState.RUNNING -> safeAccent
+                snap.state == RunState.PAUSED -> 0x99FFFFFF.toInt()
                 else -> 0x44FFFFFF
             }
             canvas.drawCircle(dotX, dotY, dotR, dotPaint)
 
-            textPaint.typeface = app.fontManager.getTypeface(settings.fontChoice, 500, 18)
-            textPaint.textSize = 15.5f * density * scale
-            textPaint.color = if (snap.state == RunState.PAUSED) 0xB3FFFFFF.toInt() else 0xFFFFFFFF.toInt()
-            val prec = if (settings.precisionMode == PrecisionMode.SECONDS) PrecisionMode.SECONDS else PrecisionMode.HUNDREDTHS
-            val text = TimeFormatter.formatCompact(snap.displayNanos, prec)
-            val fm = textPaint.fontMetrics
-            val baseline = h / 2f - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText(text, dotX + 11f * density * scale, baseline, textPaint)
+            ensureTypeface(settings.fontChoice)
+            textPaint.textSize = 15.5f * d * scale
+            textPaint.color = when {
+                snap.isOvertime -> safeAccent
+                snap.state == RunState.PRESTART -> 0xFFFFD000.toInt()
+                snap.state == RunState.PAUSED -> 0xB3FFFFFF.toInt()
+                else -> Color.WHITE
+            }
+
+            val len = formatCombinedIntoChars(settings)
+            textPaint.getFontMetrics(reusableFm)
+            val baseline = h / 2f - (reusableFm.ascent + reusableFm.descent) * 0.5f
+            canvas.drawText(combinedChars, 0, len, dotX + 11f * d * scale, baseline, textPaint)
         }
     }
 
     companion object {
+        private const val OVERLAY_NOTIFICATION_ID = 1002
+
         @Volatile
         var isRunning: Boolean = false
             private set
